@@ -1,3 +1,19 @@
-*.bat text eol=crlf
-QUICKSTART_GATEWAY.txt text eol=crlf
+# Line endings.
+#
+# The Windows helpers must keep CRLF: cmd.exe mis-parses goto labels and
+# parenthesised blocks in a .bat file that has only LF, and both of these
+# are full of them.
+#
+# They are marked -text rather than "text eol=crlf" on purpose. "text"
+# asks git to store LF and convert on checkout, but uploads made through
+# the GitHub web interface write the raw bytes and bypass the filter
+# entirely -- which is how v0.9.96 came to hold CRLF blobs under an
+# eol=crlf rule, leaving every fresh clone showing these two files as
+# modified with no way to clear it. -text stores them byte for byte, so
+# what is committed is what is checked out however it got there.
+*.bat -text
+QUICKSTART_GATEWAY.txt -text
+
+# Shell scripts must be LF: bash on the Pi fails outright on CRLF, and
+# these are uploaded as LF, so storing them normalised is consistent.
 *.sh text eol=lf
