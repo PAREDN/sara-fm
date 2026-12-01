@@ -36,6 +36,9 @@ check and improve it.
 - **Windows gateways and clients:** download the latest `sara-fm-*-win64.zip`
   from *Releases*, unzip it, and follow `QUICKSTART_GATEWAY.txt`. No Python
   install is needed.
+- **Raspberry Pi and anything running from source:** download the latest
+  `sara-fm-*-source.zip` from *Releases* (or clone this repository), unzip
+  it, and follow the Pi or source instructions below.
 - **From source** (Windows or Linux, Python 3.11+):
 
   ```

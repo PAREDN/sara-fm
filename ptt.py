@@ -52,6 +52,15 @@ def take_slow_hid() -> list:
     return out
 
 
+ptt_notes = []          # v0.9.102: lines for the app's log, drained by take_ptt_notes
+
+
+def take_ptt_notes() -> list:
+    out = list(ptt_notes)
+    ptt_notes.clear()
+    return out
+
+
 def _ensure_hidapi():
     """Make sure hidapi (with DLL) is installed, not the broken 'hid' package."""
     global _hidapi_ok
@@ -136,11 +145,23 @@ class CM108PTT:
     Uses exact method confirmed by ptt_test3: GPIO3 (0x04), format 1.
     """
 
+    # v0.9.102: how many bytes of the report to send. Field (first Raspberry
+    # Pi, DW1IRF): every key-up failed with "HID write returned -1" while the
+    # interface opened and answered. hidapi built with the LIBUSB backend --
+    # which is what "pip install hidapi" gives on Linux -- sends the report as
+    # a control transfer of exactly the length given, and a CM108 stalls on
+    # anything but its own 4-byte report (plus the report number). The hidraw
+    # backend and Windows simply ignore the extra bytes, which is why eight
+    # worked everywhere until now. Tried in this order, and the length that
+    # the interface accepts is remembered.
+    REPORT_LENGTHS = (8, 5, 4)
+
     def __init__(self, path=None, gpio_pin=CM108_GPIO_PIN):
         self._path     = path
         self._gpio_pin = gpio_pin
         self._dev      = None
         self._keyed    = False
+        self._report_len = None      # learned on the first successful write
 
     def open(self):
         import hid
@@ -164,9 +185,9 @@ class CM108PTT:
         _note_hid("opening the RA-Board", t0)
         self._opened_path = target_path     # v0.8.9: reopen THIS board only
 
-        # Send PTT OFF immediately to verify device is responsive
-        self._dev.write([0x00, 0x00, 0x00,
-                         self._gpio_pin, 0x00, 0x00, 0x00, 0x00])
+        # Send PTT OFF immediately to verify device is responsive -- and, on
+        # the way, learn the report length this interface accepts (v0.9.102).
+        self._send_inner(False)
         return True
 
     def close(self):
@@ -217,10 +238,24 @@ class CM108PTT:
             try:
                 if self._dev is None:
                     self._reopen()
-                r = self._dev.write(report)
-                if r is None or r >= 0:
-                    return
-                last = OSError(f"HID write returned {r}")
+                lengths = (self._report_len,) if self._report_len else self.REPORT_LENGTHS
+                for n in lengths:                       # v0.9.102
+                    try:
+                        r = self._dev.write(report[:n])
+                    except Exception as e:
+                        last = e
+                        continue
+                    if r is None or r >= 0:
+                        if self._report_len is None:
+                            self._report_len = n
+                            if n != self.REPORT_LENGTHS[0]:
+                                ptt_notes.append(
+                                    f"This CM108 interface takes a {n}-byte PTT report, not the "
+                                    f"usual {self.REPORT_LENGTHS[0]} (hidapi's libusb back end). "
+                                    f"Using {n} bytes from now on.")
+                                del ptt_notes[:-5]
+                        return
+                    last = OSError(f"HID write of {n} bytes returned {r}")
             except Exception as e:
                 last = e
             try:

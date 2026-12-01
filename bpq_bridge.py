@@ -37,6 +37,30 @@ from typing import Callable, Optional
 
 import kiss
 
+BIND_WAIT_S = 4.0        # v0.9.108: see BpqBridge.start
+
+
+def hold_port_exclusively(sock):
+    """Claim a port so that nothing else can take it while we hold it.
+
+    v0.9.143, found by the Windows build (DW1IRF): SO_REUSEADDR does NOT
+    mean the same thing on both systems, and we were setting it on both.
+
+      Linux   a second bind to a port in use still fails. SO_REUSEADDR
+              only relaxes the TIME_WAIT case, which is what we want.
+      Windows SO_REUSEADDR lets a second socket bind a port that is
+              ALREADY IN USE, and take it. Two copies of SARA FM, or a
+              copy left running, would each think they had the KISS port,
+              and a BPQ32 connecting could land on either. Nothing would
+              report an error; frames would simply go to the wrong one.
+
+    Windows' option for "this port is mine" is SO_EXCLUSIVEADDRUSE, which
+    exists nowhere else, so pick by what the platform actually offers.
+    """
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):          # Windows
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:                                                # Linux, macOS
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 DEFAULT_PORT = 8105   # matches TCPPORT in the original BPQ32_SARA_FM.cfg
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -255,14 +279,92 @@ class BpqBridge:
         with self._ack_lock:
             self._ack_pending.clear()
         self.ackmode_seen = False
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_sock.bind((host, port))
+        # v0.9.108: the port can still be held for a moment by the bridge
+        # that has just been stopped -- a settings change restarts both at
+        # once. Field (first Raspberry Pi, v0.9.107): saving a setting from
+        # the phone page left "Could not start KISS server on port 8105:
+        # [Errno 98] Address already in use" and no bridge at all, which on a
+        # headless station means nothing can reach the radio until someone
+        # restarts the service. Wait for it instead of giving up.
+        deadline = time.time() + BIND_WAIT_S
+        while True:
+            self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            hold_port_exclusively(self._server_sock)
+            try:
+                self._server_sock.bind((host, port))
+                break
+            except OSError:
+                try:
+                    self._server_sock.close()
+                except OSError:
+                    pass
+                self._server_sock = None
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.1)
         self._server_sock.listen(1)
         self._running = True
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
         self._safe_status(f"Listening on {host}:{port} for a KISS client (BPQ32, Winlink Express, etc.)...")
+
+    # 0.9.151, field (DW1IRF-5): "I clicked Drop the Link... a few
+    # connection exchanges will still continue until it finishes the actual
+    # connection." Closing the socket alone was too gentle. BPQ32 dials the
+    # KISS port straight back in -- it is the one that connects here -- and
+    # its AX.25 session survives the blink, so the exchange carried on.
+    #
+    # To end a session we have to keep the link down long enough for BPQ32's
+    # own link layer to give up: its connect retries (2 on a PAREDN station)
+    # times its retry timer. Twelve seconds covers that with room to spare,
+    # and is short enough that the station is back on the air before anyone
+    # has finished reading the message saying what happened.
+    DROP_HOLD_S = 12.0
+
+    def drop_client(self) -> bool:
+        """Close the KISS connection to BPQ32, leaving the modem running.
+
+        v0.9.148, field (DW1IRF-5): an operator needs to abandon a connect
+        that is going nowhere and call a different gateway, without waiting
+        for it to time out. BPQ32 offers no way to do that -- its forwarding
+        endpoint accepts StartForward and nothing else -- so the link has to
+        be broken from underneath it.
+
+        Of the ways to break it, this is the gentlest. Stopping the modem
+        would take the sound card down with it and lose the sync we have;
+        injecting an AX.25 DISC is not something this modem does, by design.
+        Closing the KISS socket instead tells BPQ32 at once that its port
+        has gone: it fails the session locally, and reconnects a moment
+        later by itself, because it is the one that dials in here.
+
+        The far station is not told anything -- it sees a link that stopped
+        answering and times out on its own schedule. That is the honest cost
+        of having no protocol-level cancel, and the operator is told so.
+
+        Returns True if there was a connection to drop.
+        """
+        with self._client_lock:
+            sock = self._client_sock
+            # Hold the door shut even if nothing is connected this instant:
+            # BPQ32 may be between attempts, and letting it straight back in
+            # would leave the session running after the operator asked for it
+            # to stop.
+            self._drop_until = time.monotonic() + self.DROP_HOLD_S
+            if sock is None:
+                self._safe_status(
+                    f"No KISS client connected; keeping the port shut for "
+                    f"{self.DROP_HOLD_S:.0f}s.")
+                return False
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self._client_sock = None
+            self._client_ip = None
+        self._safe_status(
+            f"Link to BPQ32 dropped by the operator. Holding it down for "
+            f"{self.DROP_HOLD_S:.0f}s so the session ends, then it reconnects.")
+        return True
 
     def stop(self):
         self._running = False
@@ -346,6 +448,12 @@ class BpqBridge:
             except OSError:
                 break
             ip = addr[0]
+            # 0.9.151: the operator asked for this session to stop. Let BPQ32
+            # back in too soon and it simply carries on where it left off.
+            left = getattr(self, "_drop_until", 0.0) - time.monotonic()
+            if left > 0:
+                self._refuse(client, f"Link held down by the operator for another {left:.0f}s.")
+                continue
             allow = getattr(self, "_allow", None)
             if allow is not None and not ip_allowed(ip, allow):
                 self._refuse(client, f"Refused KISS client from {ip}: not in the allowed list.")

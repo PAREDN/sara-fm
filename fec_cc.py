@@ -24,6 +24,8 @@ Pure numpy: ~5,000-bit frames decode in well under a second on a gateway PC.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 K = 7
@@ -164,6 +166,87 @@ def deinterleave(vals, row_len: int) -> np.ndarray:
     vals = np.asarray(vals)
     perm = interleave_perm(len(vals), row_len)
     return vals[perm]
+
+
+# ── v0.9.175: the scatter interleaver ────────────────────────────────────
+#
+# Field (DW1IRF, four runs, 2026-11-29): 1031 Hz at 6.5-8.8% bit errors and
+# 2062 Hz at 3.7-5.1% in 16QAM Wide C, every other carrier under 2.5%, and
+# QPSK Wide over the same eighteen carriers measuring 0.0% throughout. Two
+# damaged carriers out of eighteen, and the coded mode could not carry them.
+#
+# It should have been able to. Two carriers is 11% of the coded bits, and a
+# rate-2/3 code carries 33% redundancy. Erasing them outright in simulation
+# did not help either, which is the clue: the problem was never how much was
+# lost, but WHERE the losses landed after de-interleaving.
+#
+# `interleave_perm` above is a block interleaver whose row length is the
+# coded bits per OFDM symbol. One carrier therefore occupies the SAME few
+# columns of every row. Read the block back column-major and those columns
+# come out as long contiguous runs -- so a steady per-carrier impairment is
+# converted into exactly the burst pattern a convolutional decoder cannot
+# survive. For this class of damage the interleaver was doing the opposite
+# of its job.
+#
+# The fix is to break the periodicity. A stride permutation coprime with the
+# block length maps the carrier's arithmetic progression to another one with
+# a large common difference, so its bits land far apart in the codeword and
+# the Viterbi decoder sees scattered single errors instead of bursts.
+#
+# Measured over the same frames, carriers 3 and 12 damaged, 40 trials each:
+#
+#     damage      block interleave     scatter
+#     sigma 0.45       19/40            40/40
+#     sigma 0.55        3/40            40/40
+#     sigma 0.70        0/40            40/40
+#     sigma 0.95        0/40            40/40     <- the field's level
+#     sigma 1.30        0/40            40/40
+#     sigma 1.80        0/40            40/40
+#
+# It costs nothing: same bits, same symbols, same frame length, same time on
+# the air. Only the order changes. Because the frame is bit-for-bit the same
+# size, a receiver can simply try both orderings and keep whichever passes
+# CRC, so there is no flag day and no way for the two ends to talk past each
+# other -- see ofdm_core's decode path.
+GOLDEN = 0.6180339887498949
+
+
+def scatter_stride(n: int) -> int:
+    """A stride coprime with n, near the golden ratio of it.
+
+    Deterministic, so both ends derive the same value from the block length
+    alone and nothing has to be signalled. Near-golden strides spread
+    progressions about as evenly as a single stride can.
+    """
+    if n < 3:
+        return 1
+    want = max(1, int(round(n * GOLDEN)))
+    for d in range(n):
+        for cand in (want + d, want - d):
+            if 1 <= cand < n and math.gcd(cand, n) == 1:
+                return cand
+    return 1
+
+
+def scatter_perm(n: int) -> np.ndarray:
+    """perm[i] = where coded bit i is sent. A bijection, so it inverts."""
+    if n <= 0:
+        return np.zeros(0, dtype=np.int64)
+    return (np.arange(n, dtype=np.int64) * scatter_stride(n)) % n
+
+
+def scatter(bits) -> np.ndarray:
+    """Coded bits -> on-air order."""
+    bits = np.asarray(bits)
+    out = np.empty_like(bits)
+    out[scatter_perm(len(bits))] = bits
+    return out
+
+
+def unscatter(vals) -> np.ndarray:
+    """On-air order (bits or LLRs) -> coded order."""
+    vals = np.asarray(vals)
+    return vals[scatter_perm(len(vals))]
 
 
 # ── soft demapping (max-log) ─────────────────────────────────────────────

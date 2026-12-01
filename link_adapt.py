@@ -734,6 +734,27 @@ REPORT_LEN = 9          # magic(2) ver mode n_ok n_bad snr(int8) fec_max% fec_av
 CAP_QAM16 = 0x01
 CAP_QAM64 = 0x02        # v0.9.18: decodes 64-QAM Wide
 CAP_CODED = 0x04        # v0.9.24: decodes the coded Wide modes (ofdm_core.CODED)
+# v0.9.175: understands the scatter bit ordering (fec_cc.scatter). A receiver
+# running it tries BOTH orderings and keeps whichever passes CRC, so this bit
+# is not needed for correctness -- it exists so a sender never scatters
+# towards a station that would simply fail to decode it. Older stations do
+# not set it and never receive scattered frames.
+CAP_SCATTER = 0x08
+# v0.9.178: OFF by default. Two field runs with scatter active in 100% of
+# coded frames showed no gain, and the second was slower on the receive leg.
+# The mechanism it fixes is real and reproducible on the bench, but the bench
+# channel was harsher than this link, so the headroom it recovers here is not
+# worth a regression. The station advertises the capability only when the
+# operator turns it on, so with it off a v0.9.178 station is indistinguishable
+# from v0.9.174 on the air -- which makes a clean A/B possible.
+SCATTER_ENABLED = False
+
+
+def my_caps() -> int:
+    caps = CAP_QAM16 | CAP_QAM64 | CAP_CODED
+    return caps | CAP_SCATTER if SCATTER_ENABLED else caps
+
+
 MY_CAPS = CAP_QAM16 | CAP_QAM64 | CAP_CODED
 # v0.9.18: one more byte after caps: the median DATA-CARRIER S/N of the
 # frames reported on (int8, 0x80 = not measured). Versions up to v0.9.17
@@ -864,7 +885,7 @@ class RxStats:
         # leaves out the coded modes (CAP_CODED): field (DX1FLR, 0.9.84) its
         # PC lost sound-card input only while 16QAM Wide C frames arrived --
         # those take this decoder ~2x the work of QPSK Wide per second of air.
-        self.my_caps = MY_CAPS
+        self.my_caps = my_caps()
 
     @_locked
     def on_frame(self, src: str, modulation: int, snr_db, fec_corrected: int, payload_len: int,
@@ -1044,7 +1065,40 @@ RESUME_WINDOW_S = 6 * 3600.0   # a new connection within this long of a clean se
 # and, below STRONG_SNR_DB, puts the faster mode on hold as usual).
 CLEAN_PROBE_TO = {ofdm.MOD_QPSK_WIDE: 17, ofdm.MOD_QAM16_WIDE_C: 18, ofdm.MOD_QAM16_WIDE: 22,
                   ofdm.MOD_QAM64_WIDE_C: 27, ofdm.MOD_QAM64_WIDE: 29}   # by mode tried
-CLEAN_PROBE_FEC_PCT = 4
+# v0.9.182 -- field (DV1UK -> DW1IRF, 2026-12-01, and every receive test for
+# months). This was 4, and 4 is below the smallest amount of FEC a frame can
+# use. A Reed-Solomon block corrects up to 12 bytes, so ONE repaired byte is
+# 8.3% -- more than double the threshold. "Spotless" therefore meant "the FEC
+# did literally nothing", across three consecutive reports, each of which
+# carries the MAXIMUM over its whole window.
+#
+# On the link it was written for that is unreachable. Measured over 346
+# frames at DW1IRF:
+#
+#     0 bytes repaired   144 frames  (42%)   0.0% of capacity
+#     1 byte             131 frames  (38%)   8.3%
+#     2 bytes             50 frames  (14%)  16.7%
+#     3 or more           21 frames  ( 6%)  25%+
+#
+# 42% of frames qualified individually, so a five-frame window qualified
+# about 1% of the time and three consecutive windows essentially never. The
+# clean probe -- added in v0.9.17 precisely to rescue a link sitting just
+# under the step-up S/N -- could not fire.
+#
+# And that link sits exactly there: DW1IRF reports S/N 20 dB where
+# UP_SNR_TO[QPSK Wide] is 21. One decibel short of the normal step up, with
+# the probe that exists for that case unreachable, so every receive ran its
+# whole length in narrow QPSK while the send direction (where DV1UK reports
+# 23-30 dB) climbed to 16QAM Wide without trouble. That asymmetry is the
+# "receive is always slow" the field has reported for months.
+#
+# 17% allows two of the twelve correctable bytes, which leaves 83% of the
+# FEC's margin unused -- a healthy link by any reading, and the thing the
+# probe is meant to detect. It stays stricter than UP_FEC_MAX_PCT (25%, three
+# bytes), which is right: the probe fires at a LOWER S/N than the normal step
+# up, so it should want cleaner FEC, not dirtier. A probe that fails steps
+# straight back and doubles its wait, exactly as before.
+CLEAN_PROBE_FEC_PCT = 17
 CLEAN_PROBE_REPORTS = 3
 # v0.9.17 -- field (v0.9.16, DV1UK-10 -> DW1IRF, a weaker day: 19-21 dB):
 # QPSK reports were spotless (FEC 0%, 7 ok / 0 lost) but under the 21 dB
@@ -1107,6 +1161,7 @@ class _PeerTx:
     last_down: float = -1e9
     last_report: float = -1e9
     last_report_clean: bool = False
+    closing: bool = False       # v0.9.181: DISC seen; stop adapting (session_closing)
     last_retx: float = -1e9
     last_tx: float = -1e9       # when we last chose a mode for (i.e. sent to) this peer
     last_change: float = -1e9   # v0.9.1: when the mode last changed (or the connection started)
@@ -1312,6 +1367,59 @@ class SpeedController:
             self._set(peer, p, self._up_idx(p, now), now, "no losses for a while")
         return LADDER[p.idx]
 
+    def session_closing(self, peer: str, now: float | None = None) -> None:
+        """A DISC has passed either way: stop adapting this peer's rung.
+
+        v0.9.181, field (DV1UK -> DW1IRF, 2026-12-01). A session ran its
+        whole length in 16QAM Wide C with FEC 0% and nothing lost, sent its
+        disconnect, and then ONE SECOND LATER a last straggling report
+        stepped it down:
+
+            12:46:50  TX  [16QAM Wide C]  {DISCp}
+            12:46:51  16QAM Wide C -> QPSK Wide  (they report S/N 20 dB)
+
+        That down-step cleared last_report_clean, so new_connection() could
+        no longer see a session that "ended clean" and started fresh at
+        narrow QPSK instead -- two rungs below a link that had just been
+        working perfectly. The next two messages ran their entire length in
+        narrow QPSK, 61 and 81 frames, at half the throughput of the message
+        before them.
+
+        Adapting during teardown cannot help: there is no data left to send.
+        It can only corrupt what the next connection inherits. So from the
+        DISC until the next SABM, reports are still recorded for the link
+        statistics but no longer move the rung or disturb the resume state.
+        """
+        p = self.peers.get(str(peer)) if peer else None
+        if p is None and peer:
+            want = base_call(str(peer))
+            for k, v in self.peers.items():
+                if base_call(k) == want:
+                    p = v
+                    break
+        if p is not None:
+            p.closing = True
+
+    def peer_scatters(self, call) -> bool:
+        """May we use the scatter ordering towards this station?
+
+        Only once it has told us it understands it. Silence means an older
+        station, so the answer stays no and nothing changes for it.
+        """
+        if not call:
+            return False
+        p = self.peers.get(str(call))
+        if p is None:
+            # The report may have been recorded under another SSID of the
+            # same station; the radio and its software are the same either
+            # way, so the capability is too.
+            want = base_call(str(call))
+            for k, v in self.peers.items():
+                if base_call(k) == want:
+                    p = v
+                    break
+        return bool(p is not None and p.caps & CAP_SCATTER)
+
     def _max_for(self, p: _PeerTx) -> int:
         """v0.9.4: 16-QAM Wide only for a station that said it decodes it;
         v0.9.18: 64-QAM Wide likewise (CAP_QAM64); v0.9.24: coded modes
@@ -1380,11 +1488,84 @@ class SpeedController:
         cur = LADDER[p.idx]
         if r.mode != cur:
             return                      # about frames sent in another mode: not evidence for this one
+        # v0.9.181: the session is tearing down -- see session_closing().
+        if getattr(p, "closing", False):
+            return
         bad = r.n_bad > 0
         heavy = r.fec_max_pct >= DOWN_FEC_PCT
-        low = ((cur in DOWN_SNR_DB and r.snr_db < DOWN_SNR_DB[cur])
-               or (cur in DOWN_CARRIER_DB and r.carrier_snr_db is not None
-                   and r.carrier_snr_db < DOWN_CARRIER_DB[cur]))
+        low_snr = cur in DOWN_SNR_DB and r.snr_db < DOWN_SNR_DB[cur]
+        low_car = (cur in DOWN_CARRIER_DB and r.carrier_snr_db is not None
+                   and r.carrier_snr_db < DOWN_CARRIER_DB[cur])
+        low = low_snr or low_car
+
+        # v0.9.174: a measurement beats a prediction.
+        #
+        # Field (DV1UK -> DW1IRF-10 as gateway, 2026-11-29). Three times in
+        # one run the ladder climbed to 16QAM Wide C on a clean report, then
+        # stepped straight back down to QPSK Wide with the reason "(they
+        # report S/N 21 dB)" -- no losses, no FEC figure, because there were
+        # none to report. Each round trip cost a transmission, and two of the
+        # five test messages ran at 840-875 bps where the others managed
+        # 1335-1466.
+        #
+        # What tripped it: DW1IRF's receive mangles AMPLITUDE but not phase
+        # (its 16QAM Wide C carriers run 1031 Hz 6.9%, 2062 Hz 3.7%, while
+        # QPSK Wide over those same carriers is 0.0-0.4%). So the per-carrier
+        # EVM median reads about 7 dB -- under DOWN_CARRIER_DB's 12 -- while
+        # the coded mode's FEC carries the frames perfectly: 0 lost, 0% of
+        # the FEC budget used.
+        #
+        # DOWN_SNR_DB and DOWN_CARRIER_DB are predictions of whether a mode
+        # OUGHT to work. n_bad and fec_max_pct are the record of whether it
+        # DID. When a report says the mode delivered flawlessly, the
+        # prediction is simply wrong about this path, and acting on it costs
+        # real throughput. So a flawless report never triggers the predictive
+        # step down.
+        #
+        # Deliberately narrow, because two older tests were right to insist
+        # on the old behaviour and both would have broken under a broad rule:
+        #
+        #   - CODED MODES ONLY. A coded rung exists precisely to deliver
+        #     where the carriers are too poor for the uncoded one, so a low
+        #     carrier reading there is not news. In an uncoded mode the same
+        #     reading really does predict the next frame failing, and
+        #     "16QAM Wide steps down to QPSK Wide below 20 dB" stands.
+        #   - CARRIER TRIGGER ONLY. A preamble S/N under DOWN_SNR_DB means
+        #     the signal itself is going away -- a fade, which carries into
+        #     the next frame. Carrier EVM low while delivery is perfect means
+        #     distortion the FEC is absorbing: a standing property of the
+        #     path, not a trend. So low_snr still steps down.
+        #
+        # This cannot let the ladder climb on luck: stepping UP still needs
+        # UP_SNR_TO and UP_CARRIER_TO, which are untouched. It only lets a
+        # mode that is working STAY where it is. The moment anything is
+        # actually lost or the FEC starts working for its living, `bad` and
+        # `heavy` step it down exactly as before.
+        # v0.9.183: one definition of "healthy", used in both directions.
+        #
+        # Field (DV1UK -> DW1IRF, 2026-12-01). v0.9.182 made the clean probe
+        # reachable and the receive leg jumped from 983 to 1635 bps -- but the
+        # ladder then flapped, four round trips in one run:
+        #
+        #   QPSK Wide -> 16QAM Wide C  (trying faster: QPSK Wide spotless at S/N 19 dB)
+        #   16QAM Wide C -> QPSK Wide  (they report S/N 19 dB)
+        #   QPSK Wide -> 16QAM Wide C  (trying faster: QPSK Wide spotless at S/N 19 dB)
+        #   16QAM Wide C -> QPSK Wide  (they report S/N 20 dB -- on hold 90 s)
+        #
+        # Promoted on a report that counts as spotless (FEC at or under
+        # CLEAN_PROBE_FEC_PCT), then demoted on a report of the same quality,
+        # because this rule demanded fec_max_pct <= 0 -- a stricter standard
+        # than the one that promoted it. A system that promotes on one
+        # definition of healthy and demotes on a tighter one oscillates by
+        # construction, and every round trip costs a transmission.
+        #
+        # So the predictive step down now honours the same bar the probe
+        # promotes on. Real trouble is untouched: `bad` (anything lost) and
+        # `heavy` (FEC at DOWN_FEC_PCT or above) still step down at once, and
+        # the field run's legitimate "FEC 62% used" demotion still fires.
+        if (low and not bad and r.fec_max_pct <= CLEAN_PROBE_FEC_PCT
+                and cur in ofdm.CODED and not low_snr):
+            low = False
         p.last_report_clean = not (bad or heavy or low)
         strong = r.snr_db >= STRONG_SNR_DB
         if bad or heavy or low:

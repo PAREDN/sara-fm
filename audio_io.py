@@ -38,6 +38,8 @@ import pyaudio
 import ofdm_core as ofdm
 from ptt import PTTController, PTT_VOX
 
+_perf = time.perf_counter      # v0.9.97: kept by name (tests swap this module's `time`)
+
 DEFAULT_TX_LEAD_MS = 600   # silence before the burst — PTT keying / radio settle time
 DEFAULT_TX_TAIL_MS = 150   # silence after the burst — clean PTT release
 DEFAULT_TX_LEVEL = 0.4     # transmit amplitude (adjustable per station, v0.6.5)
@@ -96,6 +98,7 @@ SESSION_ACTIVE_S = 60.0
 # CARRIER_BUSY_RMS remains the fallback for the first second after start,
 # before any floor is known.
 # ─────────────────────────────────────────────────────────────────────────
+NOISE_AFTER_TX_S = 0.6        # v0.9.100: see AudioEngine._rx_block
 NOISE_BLOCK_S = 1.0
 NOISE_HISTORY_BLOCKS = 60
 BUSY_MARGIN_DB = 6.0
@@ -218,7 +221,24 @@ RELAY_YIELD_S = 4.5
 TURN_IDLE_S = 1.5
 # v0.9.66: unbroken clear channel a digipeater needs before relaying (see
 # AudioEngine._hold_clear); gaps inside a sender's burst are BURST_GAP_S.
+# v0.9.103: PortAudio errors that mean "this stream is no good any more"
+# (paBadStreamPtr, paStreamIsStopped, paStreamIsNotStopped, paInputOverflowed,
+# paOutputUnderflowed, paInternalError).
+STREAM_ERRORS = (-9988, -9983, -9982, -9981, -9980, -9986)
+MAX_PERIOD_FRAMES_UNIX = 2048   # v0.9.105: see AudioEngine.__init__
 DIGI_MIN_CLEAR_S = 1.2
+# v0.9.104: v0.9.100 waited here for the next frame before unkeying, on the
+# reading that a 7-frame window went out as four transmissions. It did not.
+# The four lines in that log were four FRAMES of one key-up: a 548-byte
+# 16QAM Wide C payload is 1.52 s of audio and the next frame began 1.70 s
+# later -- 1.52 plus the 0.2 s gap tone. Four key-ups would have been at
+# least 2.3 s apart, each paying its own 600 ms lead-in. The wait only ever
+# cost 0.35 s at the end of a window, and the field numbers show it: 980 bps
+# against v0.9.99's 1003 bps on the same test, about 2 s over six windows.
+TX_DRY_MARGIN_S = 0.12        # v0.9.98: see AudioEngine._note_tx_feed
+TONE_AHEAD_S = 0.08            # ...extra tone only when the sound card is this close to empty
+TONE_CHUNK = 2560             # 53 ms of fill tone = 55 whole cycles (AudioEngine._tone_while)
+EDGE_LEVEL_S = 0.3            # v0.9.98: see AudioEngine.clear_edge_levels
 # ─────────────────────────────────────────────────────────────────────────
 # Slow PCs (v0.9.26). Field (v0.9.24, gateway DX1PAR): "sound card input
 # lost" 5-13 times every 10 s through whole sessions, and right after Start
@@ -286,6 +306,28 @@ SARA_CONTINUE_S = 3.5
 # (v0.9.26, without the hold, ran the same path visibly quicker). A carrier
 # still carrying a burst reads within ~1-2 dB of its frames.
 SARA_LEVEL_MATCH_DB = 3.0
+# v0.9.98: ...and only while what is heard still LOOKS like a SARA FM signal.
+# Field (v0.9.97, gateway DX1PAR on a Wyse 3040 <- DW1IRF): DW1IRF's frames at
+# -16 dBFS, the noise DX1PAR's radio put out after each of them at -13 dBFS --
+# exactly 3 dB, so the level test above passed and DX1PAR sat out the whole
+# 3.5 s before EVERY reply (33 times in a 5-minute session). No level window
+# can be right for every radio. What noise cannot imitate is the signal's
+# shape: every OFDM symbol starts with a copy of its own last 128 samples
+# (the cyclic prefix), so the audio matches itself FFT_SIZE samples later --
+# by about +0.2 for any SARA FM mode, by +1.0 for the fill tone (1031.25 Hz is
+# 11 whole cycles in 512 samples) and by 0, give or take, for noise. Measured
+# over CP_WINDOW_S: every mode at S/N 10 dB and up reads +0.10 or more through
+# a whole burst, preambles and gaps included; radio noise reads below
+# CP_NOISE_BELOW nine times out of ten. CP_NOISE_HOLD_S of such readings in a
+# row after the last direct proof ends the hold (a 0.4 s noise hit in the
+# middle of a frame gives 0.36 s of them at most; the frame after it is still
+# protected); the next frame or fill tone starts the hold again. Simulated,
+# frames then radio noise at the same level: DCD clear 0.9 s after the carrier
+# drops (median; 1.3 s nine times out of ten) instead of 3.5 s every time.
+CP_WINDOW_S = 0.4
+CP_NOISE_BELOW = 0.06
+CP_NOISE_HOLD_S = 0.6
+CP_MIN_SNR_DB = 10.0       # weaker stations: the level test alone, as before
 
 # v0.9.25: a STEADY tone near the fill frequency is not a SARA-PP station.
 # Field (v0.9.24, DV1UK, DCD "SARA-PP signals only"): the lamp sat on
@@ -367,8 +409,9 @@ FILL_TONE_HZ = 1031.25
 FILL_AMPLITUDE = 0.45
 
 
-def fill_tone(n_samples: int, tx_gain: float = 0.8) -> np.ndarray:
-    n = np.arange(n_samples)
+def fill_tone(n_samples: int, tx_gain: float = 0.8, start: int = 0) -> np.ndarray:
+    """start: sample number the tone began at, so pieces join without a click."""
+    n = np.arange(start, start + n_samples)
     return (FILL_AMPLITUDE * tx_gain *
             np.sin(2 * np.pi * FILL_TONE_HZ * n / ofdm.SAMPLE_RATE)).astype(np.float32)
 
@@ -465,6 +508,25 @@ class AudioEngine:
                  rx_buffer_frames: int = RX_BUFFER_FRAMES):
         self.input_device = input_device
         self.rx_buffer_frames = int(rx_buffer_frames)
+        if not sys.platform.startswith("win"):
+            # v0.9.105: ALSA gives a USB interface its period straight through
+            # to the USB driver, and a long one simply loses audio. Measured on
+            # the first Raspberry Pi (DW1IRF-5, CM108, 20 s of capture per row):
+            #
+            #   period 16384 (341 ms):  44 deliveries, 15.0 s of 20 received
+            #   period  4096 ( 85 ms): 215 deliveries, 18.3 s
+            #   period  2048 ( 43 ms): 468 deliveries, 20.0 s   <- all of it
+            #   period  1024 ( 21 ms): 917 deliveries, 19.6 s
+            #
+            # Slow PC mode asks for 16384, so the Pi was throwing away a
+            # quarter of everything it heard -- while arecord at the same rate
+            # ran for a minute without a single overrun. The slack Slow PC
+            # mode is for has lived in SARA FM's own queues since v0.9.99
+            # (decoding on its own thread, carrier sense on another), not in
+            # the sound card's period, so capping it costs nothing.
+            self.rx_buffer_frames = min(self.rx_buffer_frames, MAX_PERIOD_FRAMES_UNIX)
+        self._rx_times = collections.deque()               # v0.9.97: arrival time per queued block
+        self._clear_edges = collections.deque(maxlen=64)   # v0.9.97: busy -> clear moments
         self.output_device = output_device
         self.pa = pyaudio.PyAudio()
         self.rx_stream = None
@@ -489,6 +551,12 @@ class AudioEngine:
         # transmissions could be eating the full wait before anything
         # obviously wrong shows up anywhere in the log.
         self.on_carrier_wait = None
+        # v0.9.175: set by the app -- callable(dest_callsign) -> bool, saying
+        # whether that station understands the scatter bit ordering. Left
+        # None, nothing is ever scattered, which is exactly v0.9.174.
+        self.scatter_ok_for = None
+        self.tx_scattered = 0
+        self.tx_block = 0
         # Optional hook: callable(payload) fired right as a transmission
         # actually BEGINS (after any carrier-sense wait, after acquiring
         # _tx_lock, right before audio starts playing) -- not when
@@ -520,7 +588,8 @@ class AudioEngine:
         self.raw_peak = 0.0          # largest |sample| before RX gain, for clip warnings
         self._sig_levels = collections.deque(maxlen=SIGNAL_LEVEL_HISTORY)  # (time, level dBFS)
         self.last_wait_info = None   # (median level, threshold, floor) dBFS during last long wait
-        self.last_wait_by = None     # which rule held the last long wait: "level"/"spectrum"/"both"
+        self.last_wait_by = None     # which rule held the last long wait: "level"/"spectrum"/"both"/"sara"
+        self.last_wait_direct = 0.0  # v0.9.100: of which, seconds another station was still sending
         # spectral carrier detect (v0.7.6) -- see SPECTRAL_MARGIN_DB
         self._spec_ema = None
         self._spec_blocks = collections.deque(maxlen=NOISE_HISTORY_BLOCKS)
@@ -543,16 +612,36 @@ class AudioEngine:
         self._rx_rms_ema = 0.0
 
     def start(self):
-        self.ptt.open()
+        # v0.9.101: each step says what it was doing. Field (v0.9.100, first
+        # Raspberry Pi): Start failed with "Audio error: open failed" while
+        # the sound card was in perfect health -- it was hidapi refusing the
+        # CM108, for want of permission on the USB node.
+        try:
+            self.ptt.open()
+        except Exception as e:
+            raise RuntimeError(f"PTT ({getattr(self.ptt, 'method', '?')}): {e}"
+                               + self._ptt_hint(e)) from e
         _raise_priority()
-        self.rx_stream = self.pa.open(
-            format=pyaudio.paInt16, channels=1, rate=ofdm.SAMPLE_RATE,
-            input=True, input_device_index=self.input_device,
-            frames_per_buffer=self.rx_buffer_frames, stream_callback=self._rx_callback)
-        self.tx_stream = self.pa.open(
-            format=pyaudio.paFloat32, channels=1, rate=ofdm.SAMPLE_RATE,
-            output=True, output_device_index=self.output_device,
-            frames_per_buffer=1024)
+        try:
+            self.rx_stream = self.pa.open(
+                format=pyaudio.paInt16, channels=1, rate=ofdm.SAMPLE_RATE,
+                input=True, input_device_index=self.input_device,
+                frames_per_buffer=self.rx_buffer_frames, stream_callback=self._rx_callback)
+        except Exception as e:
+            raise RuntimeError(f"Input sound device {self.input_device} "
+                               f"({self.device_name(self.input_device)}): {e}") from e
+        try:
+            self.tx_stream = self.pa.open(
+                format=pyaudio.paFloat32, channels=1, rate=ofdm.SAMPLE_RATE,
+                output=True, output_device_index=self.output_device,
+                frames_per_buffer=1024)
+        except Exception as e:
+            try:
+                self.rx_stream.close()
+            except Exception:
+                pass
+            raise RuntimeError(f"Output sound device {self.output_device} "
+                               f"({self.device_name(self.output_device)}): {e}") from e
         self.running = True
         # v0.9.1: decoding runs on its own thread, not inside the audio
         # callback -- see _rx_worker.
@@ -560,6 +649,11 @@ class AudioEngine:
         self._rx_async = True
         self._rx_thread = threading.Thread(target=self._rx_worker, name="sara-rx", daemon=True)
         self._rx_thread.start()
+        self._in_q = queue.Queue()                  # v0.9.99: see _rx_callback
+        threading.Thread(target=self._in_worker, name="sara-rx-level", daemon=True).start()
+        # v0.9.97: a thread that only sleeps, to see whether SARA FM's own
+        # threads get to run on time (for the "not keeping up" diagnosis)
+        threading.Thread(target=self._heartbeat, name="sara-heartbeat", daemon=True).start()
         self.rx_stream.start_stream()
 
     def stop(self):
@@ -568,6 +662,8 @@ class AudioEngine:
             self._tx_queue.put(None)
         if getattr(self, "_rx_q", None) is not None:
             self._rx_q.put(None)
+        if getattr(self, "_in_q", None) is not None:
+            self._in_q.put(None)
         for s in (self.rx_stream, self.tx_stream):
             if s:
                 try:
@@ -591,12 +687,92 @@ class AudioEngine:
     # damage. Now the callback only measures the level (DCD stays live)
     # and hands the audio to this thread; and the receiver no longer
     # re-processes a frame it is still waiting for (OFDMReceiver.poll).
+    # ── v0.9.97: where does a dropout come from? ─────────────────────
+    # Field (0.9.86-0.9.96, Wyse 3040 gateways): the sound card loses input
+    # during 16QAM Wide C bursts, and nothing measured so far says why --
+    # the decoder isn't short of CPU. These figures go into the warning:
+    #   callback gap   longest time between two deliveries from the sound card
+    #   callback time  longest time SARA FM took to take one delivery
+    #   thread stall   how late a thread that only sleeps woke up
+    #   decode time    longest single piece of decoding
+    HEARTBEAT_S = 0.02
+
+    def _heartbeat(self):
+        while getattr(self, "running", False):
+            t = time.perf_counter()
+            time.sleep(self.HEARTBEAT_S)
+            late = time.perf_counter() - t - self.HEARTBEAT_S
+            if late > getattr(self, "_thread_stall_max", 0.0):
+                self._thread_stall_max = late
+
+    def take_dropout_stats(self) -> dict:
+        """Since the last call. Seconds."""
+        d = {"callback_gap": getattr(self, "_cb_gap_max", 0.0),
+             "callback_time": getattr(self, "_cb_time_max", 0.0),
+             "callback_period": self.rx_buffer_frames / ofdm.SAMPLE_RATE,
+             "thread_stall": getattr(self, "_thread_stall_max", 0.0),
+             "decode_time": getattr(self, "_decode_longest", 0.0),
+             "level_lag": getattr(self, "_level_lag_max", 0.0)}       # v0.9.99
+        self._cb_gap_max = self._cb_time_max = self._thread_stall_max = self._decode_longest = 0.0
+        self._level_lag_max = 0.0
+        return d
+
+    def _rx_times_q(self):
+        q = getattr(self, "_rx_times", None)
+        if q is None:
+            q = self._rx_times = collections.deque()
+        return q
+
+    def clear_edges_between(self, t0: float, t1: float) -> int:
+        """How many times the channel went from busy to clear between two
+        moments (v0.9.97: did a station unkey between two of its frames?)."""
+        return sum(1 for t, _ in list(getattr(self, "_clear_edges", ())) if t0 < t < t1)
+
+    def clear_edge_levels(self, t0: float, t1: float) -> list:
+        """dBFS the channel fell to in each of those gaps (v0.9.98)."""
+        return [20 * np.log10(max(r, 1e-9)) for t, r in list(getattr(self, "_clear_edges", ())) if t0 < t < t1]
+
+    def _track_shape(self, samples: np.ndarray):
+        """v0.9.98, see CP_WINDOW_S: how well the last CP_WINDOW_S of audio
+        matches itself one FFT length later."""
+        try:
+            lag = ofdm.N_FFT
+            x = samples.astype(np.float64)
+            prev = getattr(self, "_cp_prev", None)
+            if prev is None or len(prev) != lag:
+                prev = np.zeros(lag)
+            y = np.concatenate([prev, x])
+            a, b = y[:len(x)], y[lag:lag + len(x)]
+            self._cp_prev = y[-lag:]
+            acc = getattr(self, "_cp_acc", None)
+            if acc is None:
+                acc = self._cp_acc = collections.deque(
+                    maxlen=max(2, int(round(CP_WINDOW_S * ofdm.SAMPLE_RATE / RX_BLOCK))))
+            acc.append((float(np.dot(a, b)), 0.5 * float(np.dot(a, a) + np.dot(b, b))))
+            if len(acc) < acc.maxlen:
+                return
+            den = sum(d for _, d in acc)
+            self.cp_match = (sum(n for n, _ in acc) / den) if den > 1e-12 else 0.0
+            if self.cp_match < CP_NOISE_BELOW:
+                self._cp_low_s = getattr(self, "_cp_low_s", 0.0) + len(x) / ofdm.SAMPLE_RATE
+                if self._cp_low_s >= CP_NOISE_HOLD_S:
+                    self._cp_noise_t = time.time()
+            else:
+                self._cp_low_s = 0.0
+        except Exception:
+            pass
+
     def _rx_worker(self):
         q = self._rx_q
+        times = self._rx_times_q()
         while True:
             samples = q.get()
             if samples is None:
                 return
+            try:
+                self._cur_block_t = times.popleft()
+            except IndexError:
+                self._cur_block_t = time.time()
             backlog = q.qsize() * RX_BLOCK / ofdm.SAMPLE_RATE
             if backlog > getattr(self, "rx_backlog_max_s", 0.0):
                 self.rx_backlog_max_s = backlog
@@ -609,6 +785,10 @@ class AudioEngine:
                         if item is None:
                             return
                         dropped += 1
+                        try:
+                            times.popleft()
+                        except IndexError:
+                            pass
                 except queue.Empty:
                     pass
                 self.rx_backlog_dropped_s = (getattr(self, "rx_backlog_dropped_s", 0.0)
@@ -626,6 +806,8 @@ class AudioEngine:
                 pass
             # v0.9.43: how long the decoder itself works, for the health warning
             dt = time.perf_counter() - t0
+            if dt > getattr(self, "_decode_longest", 0.0):
+                self._decode_longest = dt                  # v0.9.97
             self.decode_busy_s = getattr(self, "decode_busy_s", 0.0) + dt
             self.decode_busy_total_s = getattr(self, "decode_busy_total_s", 0.0) + dt   # v0.9.44: CPU meter
             # v0.9.53: ...and how much of that was its OWN CPU work. On a shared
@@ -668,10 +850,15 @@ class AudioEngine:
             lvl = getattr(frame, "level_dbfs", None)
             if lvl is not None and getattr(self, "_sig_levels", None) is not None:
                 self._sig_levels.append((time.time(), lvl))
+            try:
+                frame.rx_time = getattr(self, "_cur_block_t", None) or time.time()   # v0.9.97
+            except AttributeError:
+                pass
             self._last_rx_frame_time = time.time()     # yield-to-reply (v0.8.7)
             self._last_sara_evidence = self._last_rx_frame_time   # v0.9.27
             if lvl is not None:
                 self._last_sara_level_db = lvl                     # v0.9.28
+            self._last_sara_snr_db = getattr(frame, "snr_db", None)   # v0.9.98
             self.frame_queue.put(frame)
             frame = self.receiver.poll()
 
@@ -679,24 +866,149 @@ class AudioEngine:
     PA_OUTPUT_UNDERFLOWED = -9980
 
     def _tx_write(self, data: bytes):
-        """Write transmit audio, counting output underruns (v0.9.7): when
-        this PC can't feed the sound card in time, the transmitted audio gets
-        a gap. Field (v0.9.6): 23 of K6IRF's frames never reached DW1IRF's
-        decoder at all (the preamble wasn't recognised), with K6IRF's PC
-        also losing input audio -- a gap on the TRANSMIT side would explain
-        it, and wasn't visible until now. The audio is still written in
-        full; underflow is only reported."""
-        stream = self.tx_stream
+        """Write transmit audio.
+
+        v0.9.7 counted output underruns here: when this PC cannot feed the
+        sound card in time, the transmitted audio gets a gap. Field (v0.9.6):
+        23 of K6IRF's frames never reached DW1IRF's decoder at all (the
+        preamble wasn't recognised), with K6IRF's PC also losing input audio
+        -- a gap on the TRANSMIT side would explain it, and wasn't visible
+        until then.
+
+        v0.9.103: but never ask PyAudio to raise on underflow. Its
+        write_stream() CLOSES the stream before raising -- on any error, and
+        on an underflow too when asked to report one:
+
+            if (err != paNoError) {
+              if (err == paOutputUnderflowed) {
+                if (should_throw_exception) goto error;
+              } else goto error;
+            }
+            ...
+            error:
+              PyAudioStream_Cleanup(stream);
+
+        So the first time this PC was late with the audio, SARA FM counted an
+        underrun, carried on -- and every transmission after that failed with
+        "[Errno -9988] Stream closed" until someone pressed Stop and Start.
+        Field (v0.9.102, first Raspberry Pi, DW1IRF-5): one Tune or Ping
+        worked after each Start and nothing afterwards. Windows transmits
+        underrun rarely enough that this never showed in a year of use.
+        Holes in the transmitted audio are measured by _note_tx_feed
+        (v0.9.98), which also says how long they were; PortAudio's flag added
+        nothing worth a dead stream for. A stream that dies anyway is
+        reopened and the write tried once more.
+        """
+        self._note_tx_feed(len(data))
+        for attempt in range(2):
+            stream = self.tx_stream
+            if stream is None:
+                self._reopen_tx()
+                stream = self.tx_stream
+            try:
+                stream.write(data)
+                return
+            except Exception as e:
+                if attempt or not self._is_stream_error(e):
+                    raise
+                self.tx_reopens = getattr(self, "tx_reopens", 0) + 1
+                self._reopen_tx()
+
+    @staticmethod
+    def _is_stream_error(e: Exception) -> bool:
+        """v0.9.103: an error about the stream itself -- worth reopening it
+        and trying once more. A bad argument or a stopped program is not."""
+        if not isinstance(e, OSError):
+            return False
+        codes = [a for a in e.args if isinstance(a, int)]
+        text = str(e).lower()
+        return (any(c in STREAM_ERRORS for c in codes)
+                or "stream" in text or "underflow" in text)
+
+    def _reopen_tx(self):
+        """v0.9.103: open the output stream again, after PyAudio closed it."""
         try:
-            stream.write(data, exception_on_underflow=True)
-        except TypeError:                    # a stream without that option
-            stream.write(data)
-        except OSError as e:
-            code = e.args[1] if len(e.args) > 1 else (e.args[0] if e.args else None)
-            if code == self.PA_OUTPUT_UNDERFLOWED or "underflow" in str(e).lower():
-                self.output_underruns = getattr(self, "output_underruns", 0) + 1
-            else:
-                raise
+            if self.tx_stream is not None:
+                self.tx_stream.close()
+        except Exception:
+            pass
+        self.tx_stream = None
+        self.tx_stream = self.pa.open(
+            format=pyaudio.paFloat32, channels=1, rate=ofdm.SAMPLE_RATE,
+            output=True, output_device_index=self.output_device,
+            frames_per_buffer=1024)
+
+    def take_tx_reopens(self) -> int:
+        n = getattr(self, "tx_reopens", 0)
+        self.tx_reopens = 0
+        return n
+
+    def _note_tx_feed(self, n_bytes: int):
+        """v0.9.98: did the sound card run out of audio before this piece
+        arrived? Windows rarely says so itself (v0.9.97, DX1PAR: frames 0.10-
+        0.17 s late inside a burst and no underrun reported), so SARA FM keeps
+        its own count: everything handed over since key-up lasts until
+        _tx_play_end; a piece that arrives later than that, by more than the
+        sound card's own buffer, left a hole in the transmission."""
+        now = _perf()
+        end = getattr(self, "_tx_play_end", None)
+        if end is not None and now - end > TX_DRY_MARGIN_S:
+            gap = now - end
+            self.tx_dry_count = getattr(self, "tx_dry_count", 0) + 1
+            self.tx_dry_max_s = max(getattr(self, "tx_dry_max_s", 0.0), gap)
+        self._tx_play_end = max(end if end is not None else now, now) + n_bytes / 4 / ofdm.SAMPLE_RATE
+
+    def take_tx_dry(self) -> tuple:
+        """(times the transmit audio paused mid-transmission, longest pause in
+        seconds) since the last call."""
+        n, m = getattr(self, "tx_dry_count", 0), getattr(self, "tx_dry_max_s", 0.0)
+        self.tx_dry_count, self.tx_dry_max_s = 0, 0.0
+        return n, m
+
+    def _tone_while(self, min_samples: int, tx_gain: float, work=None):
+        """Send fill tone for at least min_samples -- and for as long as
+        work() takes, which runs meanwhile on its own thread; returns what
+        work() returned (v0.9.98).
+
+        Until now the next frame was prepared AFTER its lead-in or gap tone
+        had been handed to the sound card. A normal PC does that in ~30 ms; a
+        Wyse 3040 with the decoder also busy needed 0.3-0.4 s for a 16QAM
+        Wide C frame, so the sound card ran dry for 0.1-0.2 s before every
+        frame of a burst: the carrier stayed up with nothing on it. The other
+        station's carrier sense read that as the end of the transmission, and
+        the frame then began on a sound card restarting from empty. Now the
+        tone simply carries on until the frame is ready -- no hole, and never
+        longer on the air than before."""
+        box = {}
+        th = None
+        if work is not None:
+            def run():
+                try:
+                    box["v"] = work()
+                except BaseException as e:      # handed back to the caller below
+                    box["e"] = e
+            th = threading.Thread(target=run, name="sara-tx-prepare", daemon=True)
+            th.start()
+        sent = 0
+        while True:
+            left = min_samples - sent
+            if th is None or not th.is_alive():
+                if left > 0:
+                    self._tx_write(fill_tone(left, tx_gain, sent).tobytes())
+                    sent += left
+                break
+            if left <= 0 and (getattr(self, "_tx_play_end", None) or 0.0) - _perf() > TONE_AHEAD_S:
+                th.join(0.01)       # enough tone handed over already; wait for the frame
+                continue
+            n = TONE_CHUNK if left <= 0 else min(TONE_CHUNK, left)
+            self._tx_write(fill_tone(n, tx_gain, sent).tobytes())
+            sent += n
+        if th is not None:
+            th.join()
+        if "e" in box:
+            raise box["e"]
+        self.last_tone_samples = sent
+        return box.get("v")
 
     def take_output_underruns(self) -> int:
         n = getattr(self, "output_underruns", 0)
@@ -718,20 +1030,60 @@ class AudioEngine:
         return d
 
     def _rx_callback(self, in_data, frame_count, time_info, status):
+        t_in = _perf()
+        last = getattr(self, "_cb_last", None)
+        if last is not None and t_in - last > getattr(self, "_cb_gap_max", 0.0):
+            self._cb_gap_max = t_in - last               # v0.9.97 (see take_dropout_stats)
+        self._cb_last = t_in
         if status and (status & getattr(pyaudio, "paInputOverflow", 2)):
             self.input_overruns = getattr(self, "input_overruns", 0) + 1
         # v0.9.26: the sound card now hands over RX_BUFFER_FRAMES at a time;
         # everything downstream (level, DCD, decoder) still sees RX_BLOCK
         # pieces, exactly as before.
-        step = RX_BLOCK * 2                  # int16 bytes
-        if len(in_data) <= step:
-            self._rx_block(in_data)
+        in_q = getattr(self, "_in_q", None)
+        if in_q is not None:
+            # v0.9.99: only take the audio here; level, carrier sense and the
+            # hand-over to the decoder run on their own thread (_in_worker).
+            # Field (v0.9.98, DX1PAR, Wyse 3040, 341 ms deliveries): one
+            # delivery's level/carrier-sense work took 344 ms inside this
+            # callback while a 16QAM Wide C frame was being decoded -- the
+            # next delivery had nowhere to go and the sound card dropped it.
+            in_q.put((in_data, time.time()))
         else:
-            for i in range(0, len(in_data), step):
-                self._rx_block(in_data[i:i + step])
+            self._rx_delivery(in_data, time.time())
+        dt = _perf() - t_in
+        if dt > getattr(self, "_cb_time_max", 0.0):
+            self._cb_time_max = dt
         return (None, pyaudio.paContinue)
 
-    def _rx_block(self, in_data):
+    def _rx_delivery(self, in_data, now: float):
+        step = RX_BLOCK * 2                  # int16 bytes
+        if len(in_data) <= step:
+            self._rx_block(in_data, now)
+        else:
+            # v0.9.97: each piece gets the time its last sample arrived (the
+            # whole delivery lands at once; the pieces are older, in order)
+            n = (len(in_data) + step - 1) // step
+            for k, i in enumerate(range(0, len(in_data), step)):
+                self._rx_block(in_data[i:i + step], now - (n - 1 - k) * RX_BLOCK / ofdm.SAMPLE_RATE)
+
+    def _in_worker(self):
+        q = self._in_q
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            try:
+                self._rx_delivery(*item)
+            except Exception:
+                pass
+            lag = time.time() - item[1]
+            if lag > getattr(self, "_level_lag_max", 0.0):
+                self._level_lag_max = lag
+
+    def _rx_block(self, in_data, t_block: float | None = None):
+        if t_block is None:
+            t_block = time.time()
         samples = np.frombuffer(in_data, dtype=np.int16).astype(np.float32) / 32768.0
         rec = getattr(self, "_rec", None)
         if rec is not None:                       # v0.9.47: Log > Record received audio
@@ -750,11 +1102,14 @@ class AudioEngine:
             # sound card -- it only rescales what arrived.
             samples = samples * gain
         if getattr(self, "_rx_async", False):
+            self._rx_times_q().append(t_block)
             self._rx_q.put(samples)
         else:                       # no audio thread (offline tests): decode inline
+            self._cur_block_t = t_block
             self._decode_samples(samples)
         rms = float(np.sqrt(np.mean(samples ** 2))) if len(samples) else 0.0
         self._rx_rms_ema = 0.3 * rms + 0.7 * self._rx_rms_ema
+        self._track_shape(samples)
         self._track_spectrum(samples)
         # v0.8.0: remember if a SARA-PP signal was present at any point in the
         # current 1-second block, so the noise floor never learns from it --
@@ -763,6 +1118,17 @@ class AudioEngine:
             if self._sara_direct():
                 self._last_sara_evidence = time.time()
             self._block_sara = getattr(self, "_block_sara", False) or self.sara_busy()
+            # v0.9.100: ...and never from a second in which WE transmitted.
+            # Field (v0.9.99, DW1IRF): noise floor -36 dBFS while the idle
+            # channel read -14, so the busy threshold (floor + 13 dB = -23)
+            # sat 9 dB BELOW the idle hiss and the channel read busy whenever
+            # it was idle. The radio mutes its receiver while it transmits, so
+            # those seconds are the quietest of all, and the floor was
+            # learning the muted receiver. Same shape as the open-squelch case
+            # above (v0.7.6, v0.8.0), with our own transmitter as the cause.
+            if (getattr(self, "_ptt_keyed", False)
+                    or time.time() - getattr(self, "_last_tx_end", 0.0) < NOISE_AFTER_TX_S):
+                self._block_tx = True
         except Exception:
             pass
         self._track_noise(rms, len(samples))
@@ -775,6 +1141,15 @@ class AudioEngine:
         except Exception:
             carrier = True
         self.raw_peak = max(peak, block_peak) if carrier else peak
+        # v0.9.97: remember each busy -> clear moment (see clear_edges_between)
+        edges = getattr(self, "_clear_edges", None)
+        if edges is None:
+            edges = self._clear_edges = collections.deque(maxlen=64)
+        if getattr(self, "_was_carrier", False) and not carrier:
+            edges.append([t_block, rms])
+        elif not carrier and edges and t_block - edges[-1][0] <= EDGE_LEVEL_S:
+            edges[-1][1] = min(edges[-1][1], rms)       # v0.9.98: how quiet the gap got
+        self._was_carrier = carrier
         try:
             self.level_queue.put_nowait(rms)
         except queue.Full:
@@ -829,9 +1204,9 @@ class AudioEngine:
             # transmission and idle hiss read busy 100% of the time
             # (simulated, speaker audio). A second with a SARA-PP signal in it
             # -- fill tone or a frame arriving -- is never idle.
-            if getattr(self, "_block_sara", False):
+            if getattr(self, "_block_sara", False) or getattr(self, "_block_tx", False):
                 idle_like = False
-            self._block_sara = False
+            self._block_sara = self._block_tx = False
             if not idle_like:
                 self._noise_acc = 0.0
                 self._noise_acc_n = 0
@@ -957,8 +1332,27 @@ class AudioEngine:
         foreign = at is not None and now - at < FILL_FOREIGN_HOLD_S
         return now - since >= (FILL_FOREIGN_MAX_S if foreign else FILL_STEADY_S)
 
+    def device_name(self, index) -> str:
+        """v0.9.101: the sound card's name, for an error message."""
+        try:
+            return str(self.pa.get_device_info_by_index(int(index))["name"])
+        except Exception:
+            return "?"
+
+    @staticmethod
+    def _ptt_hint(e: Exception) -> str:
+        """v0.9.101: hidapi says only "open failed" when it may not open the
+        interface -- on Linux that is nearly always permission."""
+        if sys.platform.startswith("win") or "open failed" not in str(e).lower():
+            return ""
+        return ("\n\nOn Linux this usually means permission to open the interface. The "
+                "installer's udev rules cover a CM108 interface reached either way (hidraw "
+                "or libusb) -- see docs/RASPBERRY_PI.md -- and the rules only take effect "
+                "after a reboot, or after unplugging and replugging the interface.")
+
     def _key_up(self):
         self.turn_t = self.turn_time()    # v0.9.61: before this key-up starts
+        self._tx_play_end = None          # v0.9.98: see _note_tx_feed
         self._ptt_keyed = True            # v0.9.33: TX lamp
         self.ptt.ptt_on()
 
@@ -1004,6 +1398,10 @@ class AudioEngine:
         try:
             if lv is None or time.time() - ev > SARA_CONTINUE_S or not self.level_busy():
                 return False
+            snr = getattr(self, "_last_sara_snr_db", None)
+            if (snr is not None and snr >= CP_MIN_SNR_DB
+                    and getattr(self, "_cp_noise_t", 0.0) > ev):
+                return False        # v0.9.98: noise since then, not that station
             now_db = 20 * np.log10(max(getattr(self, "_rx_rms_ema", 0.0), 1e-9))
             return abs(now_db - lv) <= SARA_LEVEL_MATCH_DB      # v0.9.28
         except Exception:
@@ -1079,6 +1477,29 @@ class AudioEngine:
                 return
             time.sleep(0.05)
 
+    def _scatter_ok(self, payload, modulation) -> bool:
+        """Whether this frame may use the scatter ordering.
+
+        Only coded modes have an interleaver to reorder, and only a station
+        that has told us it understands the ordering may be sent it. Any
+        doubt at all -- no hook, no destination, an error -- answers no, so
+        the fallback is always the v0.9.174 wire format.
+        """
+        hook = getattr(self, "scatter_ok_for", None)
+        if hook is None or modulation not in ofdm.CODED:
+            return False
+        try:
+            import link_adapt
+            dest, _src = link_adapt.first_frame_calls(payload)
+            use = bool(dest) and bool(hook(dest))
+        except Exception:
+            return False
+        if use:
+            self.tx_scattered += 1
+        else:
+            self.tx_block += 1
+        return use
+
     def _wait_clear(self, payload: bytes | None = None) -> float:
         """wait_for_clear_channel, also noting what the channel read while
         it waited (median level vs threshold vs floor) so a long wait in
@@ -1088,6 +1509,7 @@ class AudioEngine:
         seen = []
         by = {"level": 0, "spectrum": 0}
         start = time.time()
+        direct = [0.0, start]        # v0.9.100: time another station was audibly sending
         in_session = start - getattr(self, "_last_rx_frame_time", -1e9) <= SESSION_ACTIVE_S
         last_sara = [-1e9]
         self.last_wait_gave_up = False
@@ -1112,6 +1534,16 @@ class AudioEngine:
                     by["spectrum"] += self.spectral_busy()
                 except Exception:
                     pass
+                # v0.9.100: how much of this wait was the other station still
+                # transmitting -- most of a long wait usually is, and the log
+                # read as if carrier sense were at fault
+                now = time.time()
+                try:
+                    if self._sara_direct():
+                        direct[0] += min(now - direct[1], 0.5)
+                except Exception:
+                    pass
+                direct[1] = now
             return b
         waited = wait_for_clear_channel(busy)
         waited += self._hold_clear(busy, start, payload)
@@ -1126,7 +1558,13 @@ class AudioEngine:
                 self.last_wait_info = None
         else:
             self.last_wait_info = None
-        self.last_wait_by = (None if not seen else
+        self.last_wait_direct = direct[0]
+        # v0.9.100: in SARA-PP-only mode the level and spectrum detectors are
+        # not consulted at all, so naming them was misleading (field v0.9.99:
+        # "carrier detected by spectrum" on every long wait, in a mode that
+        # never asks the spectrum detector).
+        self.last_wait_by = ("sara" if getattr(self, "dcd_mode", "auto") == "sara" else
+                             None if not seen else
                              "both" if by["level"] and by["spectrum"] else
                              "spectrum" if by["spectrum"] else "level")
         return waited
@@ -1244,7 +1682,8 @@ class AudioEngine:
                 self.on_carrier_wait(waited)
             except Exception:
                 pass
-        burst = ofdm.frame_encode(payload, modulation=modulation) * tx_gain
+        burst = ofdm.frame_encode(payload, modulation=modulation,
+                                  scatter=self._scatter_ok(payload, modulation)) * tx_gain
         # Lead-in and tail carry the occupancy fill tone, not silence (see
         # FILL_TONE_HZ): a keyed-but-silent FM transmitter is invisible
         # to the other station's carrier sense.
@@ -1379,9 +1818,8 @@ class AudioEngine:
             tx_gain = first[2]
             self._key_up()
             try:
-                self._tx_write(fill_tone(int(ofdm.SAMPLE_RATE * self.tx_lead_ms / 1000),
-                                               tx_gain).tobytes())
                 item, sent = first, 0
+                tone_n = int(ofdm.SAMPLE_RATE * self.tx_lead_ms / 1000)
                 held = _NOTHING           # taken from the queue but not merged
                 merge = getattr(self, "merge_payloads", None)
 
@@ -1394,7 +1832,11 @@ class AudioEngine:
                         n = self._tx_filtered(self._tx_queue.get_nowait())   # raises queue.Empty
                         if n is not _SKIPPED:
                             return n
-                while True:
+
+                def prepare():
+                    """Merge what is queued into the next frame and encode it
+                    -- while the lead-in / gap tone is on the air (v0.9.98)."""
+                    nonlocal item, held
                     callbacks = [item[3]]
                     if merge is not None:
                         # v0.8.5: fold following small queued payloads into this
@@ -1443,13 +1885,18 @@ class AudioEngine:
                             payload = fin(payload, modulation)
                         except Exception:
                             pass
-                    burst = ofdm.frame_encode(payload, modulation=modulation) * gain
+                    burst = ofdm.frame_encode(payload, modulation=modulation,
+                                              scatter=self._scatter_ok(payload, modulation)) * gain
+                    return payload, modulation, callbacks, burst.astype(np.float32).tobytes()
+
+                while True:
+                    payload, modulation, callbacks, audio = self._tone_while(tone_n, tx_gain, prepare)
                     if self.on_tx_start is not None:
                         try:
                             self.on_tx_start(payload)
                         except Exception:
                             pass
-                    self._tx_write(burst.astype(np.float32).tobytes())
+                    self._tx_write(audio)
                     sent += 1
                     for cb in callbacks:
                         if cb is not None:
@@ -1468,8 +1915,7 @@ class AudioEngine:
                     if nxt is None:            # stop requested mid-burst
                         self._tx_queue.put(None)
                         break
-                    self._tx_write(fill_tone(int(ofdm.SAMPLE_RATE * BURST_GAP_S),
-                                                   tx_gain).tobytes())
+                    tone_n = int(ofdm.SAMPLE_RATE * BURST_GAP_S)
                     item = nxt
                 self._tx_write(fill_tone(int(ofdm.SAMPLE_RATE * self.tx_tail_ms / 1000),
                                                tx_gain).tobytes())

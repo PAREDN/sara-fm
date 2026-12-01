@@ -166,6 +166,3203 @@ by `test_offline.py`, including a full software-only round trip
 (KISS frame → OFDM air link → KISS frame again) with no BPQ32, radio,
 or network required to verify the whole chain.
 
+## v0.9.183 — promote and demote on the same standard
+
+Field (DV1UK -> DW1IRF, 2026-12-01), the first run on v0.9.182: "This version
+made a big difference in the Receive test runs."
+
+    receive  1954  1878  1702  1307  1333   mean 1635 bps
+    send     1487  1984  1905  2006  1912   mean 1859 bps
+
+Receive was 958 bps on 2026-11-28 and 983 the night before this. 1635 is
++71%, the first message at 1954 is the fastest receive the project has
+recorded, and the send/receive gap is down from over 40% to 12%. The clean
+probe fires exactly as intended: "trying faster: QPSK spotless (FEC 0%,
+0 lost) at S/N 18 dB".
+
+But the ladder then flapped, four round trips in one run:
+
+    QPSK Wide -> 16QAM Wide C  (trying faster: QPSK Wide spotless at S/N 19 dB)
+    16QAM Wide C -> QPSK Wide  (they report S/N 19 dB)
+    QPSK Wide -> 16QAM Wide C  (trying faster: QPSK Wide spotless at S/N 19 dB)
+    16QAM Wide C -> QPSK Wide  (they report S/N 20 dB -- on hold 90 s)
+
+Promoted on a report that counts as spotless, then demoted on a report of the
+same quality. v0.9.174's rule, which stops a predictive step down when the
+mode is plainly delivering, demanded fec_max_pct <= 0 -- a stricter bar than
+the one v0.9.182 promotes on. A system that promotes on one definition of
+healthy and demotes on a tighter one oscillates by construction, and each
+round trip costs a transmission.
+
+The predictive step down now honours the same bar: FEC at or under
+CLEAN_PROBE_FEC_PCT. Real trouble is untouched -- anything lost, or FEC at
+DOWN_FEC_PCT or above, still steps down at once, and this run's legitimate
+"they report FEC 62% used" demotion still fires. Two older tests that used a
+small FEC figure to mean "not flawless" are updated to state the new bar
+rather than assume the old one.
+
+Also measured, on the operator's suspicion of interference during the last
+two receive messages: both stations' channel-sharing readouts said no third
+station held the channel, and DV1UK logged 1-3 rejections a minute
+throughout the test. There is a real burst -- 337 rejections in three
+minutes -- but it begins at 16:24, two minutes AFTER the last session ended,
+so it is worth watching and was not what slowed those messages. The flapping
+was.
+
+Packaging only, no change to anything that goes on the air: build_exe.bat and
+QUICKSTART_GATEWAY.txt are restored to CRLF, and .gitattributes now marks the
+Windows helpers -text so they are stored byte for byte. Under the old
+"text eol=crlf" rule a clone of the published repository showed build_exe.bat
+and SARA-FM Selftest.bat as modified the moment it was made, with no way to
+clear it, because uploads through the GitHub web interface write raw bytes and
+bypass the filter the rule depends on. Shell scripts stay eol=lf; bash on the
+Pi fails outright on CRLF.
+
+## v0.9.182 — the clean probe was unreachable, and that is why receive was slow
+
+Field (DV1UK -> DW1IRF, 2026-12-01): "The Receive test run is still elusive
+for last few months... it is still doing slow QPSK on RX when in send it is
+fast." That is one bug, and this is it.
+
+Two numbers:
+
+    UP_SNR_TO[QPSK Wide] = 21        DW1IRF reports "S/N 20 dB"
+
+One decibel short of the normal step up. The send direction climbs easily
+because DV1UK reports 23-30 dB; the receive direction sits at 20 and cannot
+take the first step out of narrow QPSK.
+
+v0.9.17 wrote the clean probe for exactly this case -- "a spotless run at
+17 dB+ now tries Wide". It has never been able to fire. CLEAN_PROBE_FEC_PCT
+was 4, and a Reed-Solomon block corrects up to 12 bytes, so ONE repaired byte
+is 8.3% -- more than double the threshold. "Spotless" meant "the FEC did
+literally nothing", three reports running, each the MAXIMUM over its window.
+
+Measured over 346 frames at DW1IRF:
+
+    0 bytes repaired   144 frames  (42%)    0.0% of capacity
+    1 byte             131 frames  (38%)    8.3%
+    2 bytes             50 frames  (14%)   16.7%
+    3 or more           21 frames  ( 6%)   25%+
+
+    threshold 4 (zero bytes):   frame 42%, 5-frame window 1.2%, 3 in a row 0.00%
+    threshold 17 (<=2 bytes):   frame 94%, 5-frame window  73%, 3 in a row   39%
+
+So the probe now fires about 39% of the time on this link and essentially
+never before. 17% leaves 83% of the FEC's margin unused, which is a healthy
+link by any reading and precisely what the probe exists to detect, and it
+stays stricter than UP_FEC_MAX_PCT (25%, three bytes) -- correct, since the
+probe fires at a LOWER S/N than the normal step up and should want cleaner
+FEC, not dirtier. A probe that fails steps straight back and doubles its
+wait, unchanged.
+
+Two older tests asserted the previous behaviour and are updated with the
+reasoning rather than deleted: FEC 8% is now a successful probe at 25 dB, and
+a case at 30% keeps the "still too dirty to try" check honest.
+
+Worth noting what this does NOT change. DW1IRF's receive really is about
+11 dB noisier than DV1UK's -- raw input noise floor -67 dBFS against -78 --
+and that is the RemoteRig path and the speaker-output tap. The probe cannot
+make the link quieter. It can stop a link that is one decibel under an
+arbitrary threshold from being pinned at the bottom rung for an entire
+session, which is what has been happening.
+
+## v0.9.181 — teardown must not poison the next connection
+
+Field (DV1UK -> DW1IRF, 2026-12-01). Of five receive messages, the third ran
+at 1764 bps and the fourth and fifth at 995 and 994. The operator asked
+whether there was interference at those times. There was none -- v0.9.180's
+new readout said so on its first outing, and a corrected cross-check agreed:
+every one of the 52 carrier-sense holds was for DV1UK itself.
+
+The messages ran at half speed because they ran in NARROW QPSK, start to
+finish: 61 and 81 frames, no faster mode at all, where the message before
+them had 29 frames of 16QAM Wide C. The chain is four lines of DV1UK's log:
+
+    12:45:47  QPSK Wide -> 16QAM Wide C  (they report S/N 20 dB, FEC 0%, 0 lost)
+    12:46:50  TX  [16QAM Wide C]  {DISCp}
+    12:46:51  16QAM Wide C -> QPSK Wide  (they report S/N 20 dB)
+    12:51:16  QPSK Wide -> QPSK  (new connection: starting fresh)
+
+A straggling report arrived ONE SECOND after the disconnect had gone out and
+stepped the rung down. Its reason reads "S/N 20 dB" rather than a loss or an
+FEC figure, so it was the predictive carrier test, with enough FEC used to
+slip past v0.9.174's flawless-report rule but not enough to count as heavy.
+
+That down-step cleared `last_report_clean`, and `new_connection` resumes only
+from a session that ended clean -- so the next connection could see nothing
+worth resuming and started fresh at narrow QPSK, two rungs below a link that
+had been running perfectly a second earlier. v0.9.17's note already states
+the intent: "a session that ENDED spotless in a mode starts the next
+connection in that mode, not one below." Teardown was quietly undoing it.
+
+`SpeedController.session_closing(peer)` now freezes adaptation for a station
+from the DISC until its next SABM, and sara_pingpong calls it on a DISC
+either way. Reports are still recorded for the link statistics; they simply
+no longer move the rung or disturb what the next connection inherits.
+Adapting during teardown cannot help -- there is no data left to send -- so
+nothing is lost by stopping, and the test that proves it includes a control
+showing the unfixed path really does fall to narrow QPSK.
+
+Also corrected here, in the author's analysis rather than the code: the two
+stations log in UTC-8 and UTC+8, which is sixteen hours apart and therefore
+EIGHT hours apart on the clock face. Several days of cross-referencing the
+two logs had treated the displayed times as identical, and the resulting
+"zero of N events coincide" readings were an artifact of comparing events
+eight hours apart. Re-done with the offset applied, 331 of 339 decoded frames
+line up with a logged transmission from the far station, and every channel
+hold attributed to a phantom third station turns out to be the peer. The
+interference narrative built on those readings was wrong. v0.9.180's readout,
+which uses each station's own monotonic clock and never compares across
+stations, had it right from the first run.
+
+## v0.9.180 — who the channel waits were actually for
+
+Field (DW1IRF + DV1UK, 2026-11-30), with MAXFRAME back at 7. Send recovered
+to 1822 bps, right on the 1833 baseline. Receive ran at 953 against a
+baseline of 1618, and the operator asked: "probably interference?"
+
+Yes -- and proving it took cross-referencing two stations' logs by timestamp
+by hand, for the fourth time in a week. The answer was stark:
+
+    DW1IRF channel waits: 52, totalling 228 s
+      within +-8 s of ANY DV1UK transmission: 0 of 52
+
+Zero. Every hold-off was caused by a station that was not the one being
+worked, arriving at -11 to -13 dBFS against a busy threshold of -24 -- as
+strong as DV1UK's own -9. Nearly four minutes of a twelve-minute test, lost
+before a bit could be sent. It also explains the rung distribution: 99 narrow
+QPSK frames against 49 QPSK Wide and 44 16QAM Wide C, because blocked acks
+become "2 lost" and step the ladder down.
+
+Carrier sense was doing its job throughout. The report simply never said WHO
+it was waiting for, and those two cases could not be more different: waiting
+for the station being worked is ordinary half-duplex with nothing to fix,
+while waiting for a third station is somebody else occupying the frequency
+and costing the session time no modem setting recovers.
+
+A station already knows both halves. It knows when carrier sense held it off,
+and it knows when it last decoded a frame from its peer. channel_share.py
+puts them together, and the report now carries:
+
+    Channel sharing -- who the waits before transmitting were for:
+      waiting for DV1UK: 0 times, 0 s -- ordinary half-duplex, nothing to fix
+      waiting for SOMEBODY ELSE: 52 times, 229 s, arriving at -12 dBFS
+        longest single hold 4 s. These did not coincide with DV1UK's
+        transmissions, so another station was using the frequency.
+        that is 32% of the time this station was running, lost before a
+        single bit could be sent.
+        it peaked at -12 dBFS, which is a strong local signal.
+
+The classification is deliberately generous to the peer: any hold within 8
+seconds of a decoded peer frame is put down to the peer, so the
+"somebody else" figure is a floor rather than a guess, and holds under 0.3 s
+are ordinary turnaround timing and not counted at all. Measurement only;
+nothing here changes what goes on the air.
+
+Also recorded from this run: MAXFRAME 4 was tried and reverted. It cut mean
+burst length from 3.2 frames to 2.2, cost 18% of send throughput (1750 ->
+1436 bps), and fired the "they missed a frame (BPQ32 resent it)" trigger six
+times against one to three in comparable runs -- each one dropping the link
+to BPSK. Smaller windows need acknowledging twice as often, every ack has to
+win a turnaround against a busy channel, and a late ack is read as a frame
+the far station could not decode. Dropping to BPSK then lengthens the
+windows, which delays the next ack further. That trigger conflating "could
+not decode" with "ack arrived late" is a real fault, now evidenced across
+four runs, and is the next thing to fix.
+
+## v0.9.179 — record a whole connection, not a fragment
+
+Field (DW1IRF, 2026-11-30). A side-by-side run against VARA FM 4.40 over the
+same radio and interface produced the most useful measurement of the project
+so far, and raised a question only an audio recording can answer.
+
+Door to door, over five messages each way, VARA needs about 45 seconds per
+session climbing its ladder 5-7 seconds a rung, where SARA resumes from saved
+per-station levels:
+
+                  data rate        whole session
+    send    SARA  1701 bps          266 s        VARA  1082 bps   405 s
+    receive SARA  1566 bps          359 s        VARA  4326 bps   358 s
+
+SARA is 34% faster on send and level on receive, despite VARA moving data
+2.8x faster while it moves it. But that 4326 bps is the thing: it is VARA
+receiving through DW1IRF's RemoteRig path, the leg this project had treated
+as the limited one. It is not limited. Something gets 4.3 kbps through it
+while SARA gets 1.6.
+
+v0.9.47's "Record received audio" captures raw sound-card audio before RX
+gain, which is exactly the right signal to compare against -- but it stops at
+60 seconds, and a VARA session carrying 15 kB runs 92-100 seconds. A fragment
+cannot show what is worth seeing: the ladder climb, how many bytes go out per
+transmission before handing back, and how long each turnaround takes. The
+last of those bears directly on MAX_BATCH_BYTES.
+
+So there is now a second entry beside it, "Record received audio (4 min -- a
+whole connection)". Same raw capture, 240 seconds, about 23 MB of WAV. The
+60-second item stays for the quick case it was written for.
+
+## v0.9.178 — scatter becomes opt-in, and defaults to off
+
+Field (DW1IRF + DV1UK, 2026-11-29), on v0.9.177. The new line answered the
+question it was added for:
+
+    Bit ordering: sent 98 scattered / 0 block, received 49 scattered / 0 block  -- in use both ways
+
+So scatter was engaging in every coded frame, both directions, at both
+stations -- and the receive leg was SLOWER than v0.9.174, not faster.
+
+That is two runs with the feature fully active and no gain to show, against
+a bench prediction of 0/40 to 40/40. The bench was wrong about this link:
+the field reports show 16QAM Wide C decoding hundreds of frames with 1031 Hz
+at 7.3% under the OLD ordering, which could not happen if the block
+interleaver really failed every frame at that damage. The synthetic channel
+damaged both carriers hard and simultaneously at a payload size where the
+interleaver geometry lines up worst-case, and that is harsher than reality.
+
+The mechanism is real and reproducible, and the code stays. But it is not
+earning a regression on a live emergency network, so it is now a setting --
+"Scatter bit order" beside Slow PC mode and No C modes -- and it is OFF.
+
+Switched off the station does not advertise CAP_SCATTER, so nobody scatters
+towards it either and the on-air format is identical to v0.9.174 in both
+directions. That is what makes a clean A/B possible: turn it on at both ends,
+run the same five messages, turn it off, run them again. The receiver always
+accepts both orderings whatever the switch says, so changing it mid-session
+can never make an arriving frame undecodable; a test asserts that.
+
+Not the cause of this run, but found while looking and worth recording. The
+receive leg collapsed through an interaction that has nothing to do with bit
+ordering:
+
+    16QAM Wide C -> QPSK Wide  (they report 1 lost -- 16QAM Wide C on hold 90 s)
+    QPSK Wide -> QPSK          (new connection: starting fresh)
+    QPSK -> QPSK Wide          (trying faster again: S/N 21 dB is strong enough)
+    QPSK Wide -> QPSK          (new connection: starting fresh)
+
+ONE lost frame put the best rung on hold for 90 seconds. The sessions are
+60-90 seconds long, so it never came back; each new connection then started
+fresh at narrow QPSK and had two rungs to climb before the message finished.
+DW1IRF decoded 176 frames of narrow QPSK this run against 231 frames of
+16QAM Wide C the run before. A single lost frame should not cost a whole
+session, and a new connection should not drop to the bottom when the last
+one was running cleanly a rung or two up. That is the next thing to fix.
+
+## v0.9.177 — say whether scatter is actually being used
+
+Field (DW1IRF + DV1UK, 2026-11-29), on v0.9.176: "the results are good and
+very similar to our results on version 9.174."
+
+Very similar is the problem. v0.9.176 confirmed the fix -- the band report
+reads sanely again, 231 frames of 16QAM Wide C with 1031 Hz at 7.3% and
+2062 Hz at 3.9% instead of a coin flip on every carrier -- and throughput
+returned to the v0.9.174 numbers with the ladder reaching 16QAM Wide and
+64QAM Wide C. But v0.9.175 existed to make those damaged carriers survivable,
+and nothing in either report says whether the scatter ordering was engaging
+at all. The feature shipped with no observability whatsoever, which made its
+effect impossible to judge from the field.
+
+So the report now carries one line:
+
+    Bit ordering: sent 412 scattered / 0 block, received 231 scattered / 0 block  -- in use both ways
+
+Counted per coded frame, on both paths, since a station can be scattering
+one way and not the other: it only scatters towards a peer that has
+advertised CAP_SCATTER, while its own receiver always tries both orderings
+and keeps whichever verifies. Uncoded modes have no interleaver to reorder
+and are not counted.
+
+No behaviour changes. This is purely so the next run can answer the question
+the last one could not.
+
+## v0.9.176 — the band report was measuring the wrong frame
+
+Field (DW1IRF + DV1UK, 2026-11-29), on v0.9.175. Reported immediately: "it
+is not moving up in speed level."
+
+Both stations' reports showed the same impossible thing. Frames decoded,
+payloads were intact, every session said `retries: none` -- and the band
+report showed EVERY carrier at about 50% bit errors:
+
+    16QAM Wide C -- 5 frames
+      750:50.0%  843:51.5%  937:48.6%  1031:52.7%  ...  2156:55.4%
+
+Fifty percent is a coin flip. No channel does that to all eighteen carriers
+at once while the data arrives perfectly. The data was fine; the measurement
+was wrong.
+
+`_carrier_stats` re-encodes the corrected payload to recover the bits that
+were actually transmitted, which is what makes its figures unbiased. It was
+always re-encoding with the BLOCK ordering. Against a v0.9.175 scattered
+frame that compares every carrier with the wrong bits, so each one measures
+about half wrong -- exactly a coin flip, which is the signature.
+
+The consequence was the whole failure. Carrier S/N is derived from those
+same figures, so it collapsed, and `link_snr_db` reports
+`min(preamble, carriers + 14)`:
+
+    Speed to DV1UK-10: QPSK Wide -> 16QAM Wide C  (they report S/N 27 dB, FEC 0%, 0 lost)
+    Speed to DV1UK-10: 16QAM Wide C -> QPSK Wide  (they report S/N 11 dB -- 16QAM Wide C on hold 90 s)
+
+Climb, measure the mode against the wrong bits, read 11 dB, step down, hold
+it for 90 seconds, then 180, then 360. The link could never stay on the rung
+that v0.9.175 existed to make usable.
+
+`_carrier_stats` now takes the ordering the frame was decoded with and
+re-encodes to match.
+
+Worth recording why 985 tests passed over this. The scatter tests checked
+that frames DECODE under both orderings, which they did perfectly -- the
+payload path was never broken. Nothing checked what the receiver then
+REPORTED about those frames, so a diagnostic feeding link adaptation went
+unverified. The new test decodes a clean frame in both orderings and asserts
+the measured per-carrier error rate is near zero rather than near a half;
+with the fix reverted it fails at 57.1%, which is the field symptom exactly.
+
+## v0.9.175 — the interleaver was making it worse
+
+Field (DW1IRF, four runs, 2026-11-29). 16QAM Wide C measured 1031 Hz at
+6.5-8.8% bit errors and 2062 Hz at 3.7-5.1%, every other carrier under 2.5%,
+while QPSK Wide over the SAME eighteen carriers measured 0.0% throughout.
+Two damaged carriers out of eighteen, and the coded mode could not carry
+them -- which is what kept knocking the link off the higher rungs.
+
+It should have been able to. Two carriers is 11% of the coded bits and a
+rate-2/3 code carries 33% redundancy. Three things were tried before the
+cause was found, and the first two are worth recording because they both
+looked right and both did nothing:
+
+1. **Correcting the noise estimate.** `_soft_decode` measures each carrier
+   against its own hard decisions, so a carrier decided WRONGLY has its
+   error measured to the wrong constellation point -- a short distance. On a
+   synthetic copy of the field damage it under-reported carrier 3 by 4x
+   (0.293 against a true 1.163) while clean carriers read exact. Real bias,
+   found and measured. Feeding the unbiased figure back as a floor changed
+   the frame recovery rate by nothing at all, because the biased estimate
+   was already discounting that carrier 10x relative to the band.
+2. **Erasing the carriers outright** (LLR forced to zero). Also nothing.
+   Identical recovery at every damage level.
+
+That second result is the clue. If removing 11% of the coded bits entirely
+is fatal, the problem is not how much was lost but WHERE the losses land.
+
+`fec_cc.interleave_perm` is a block interleaver whose row length is the
+coded bits per OFDM symbol. One carrier therefore occupies the same few
+columns of every row, and reading the block back column-major turns those
+columns into long contiguous runs. Steady per-carrier damage was being
+converted into exactly the burst pattern a convolutional decoder cannot
+survive. For this class of impairment the interleaver was doing the precise
+opposite of its job -- and the measured longest run for one carrier is 8+
+bits where scatter leaves none at all.
+
+`fec_cc.scatter` replaces the row ordering with a stride permutation coprime
+with the block length, derived from that length alone so both ends compute
+it without signalling. The carrier's arithmetic progression maps to another
+with a large common difference, and its bits land far apart in the codeword.
+
+Measured end to end, through the whole modem in the audio domain, with
+narrowband interference on 1031 and 2062 Hz:
+
+    interference        block interleave    scatter
+    25% of signal RMS        2/25            25/25
+    35% of signal RMS        1/25            22/25
+
+and on coded bits directly, carriers 3 and 12 damaged, 40 trials each:
+
+    sigma 0.45    19/40 -> 40/40
+    sigma 0.55     3/40 -> 40/40
+    sigma 0.70     0/40 -> 40/40
+    sigma 0.95     0/40 -> 40/40      <- the field's measured level
+    sigma 1.30     0/40 -> 40/40
+    sigma 1.80     0/40 -> 40/40
+
+It costs nothing. Same bits, same symbols, same frame length, same time on
+the air -- a test asserts the two bursts are the same number of samples.
+Only the order changes.
+
+Interoperation needs no flag day. Because the frame is bit-for-bit the same
+size either way, the receiver decodes with the ordering that worked last,
+and on failure tries the other, keeping whichever passes RS and CRC. In
+steady traffic that is one Viterbi pass, exactly as before. A sender still
+only scatters towards a station advertising CAP_SCATTER, so a v0.9.174
+station is never sent an ordering it cannot read, and the unscattered wire
+format is unchanged. Uncoded modes have no interleaver to reorder and are
+untouched.
+
+## v0.9.174 — a measurement beats a prediction
+
+Field (DV1UK -> DW1IRF-10, 2026-11-29), with DW1IRF running as the gateway
+for the first time, so its receive path carried the bulk data. Three times in
+one run the ladder climbed to 16QAM Wide C on a clean report and stepped
+straight back down:
+
+    Speed to DW1IRF-10: QPSK Wide -> 16QAM Wide C  (they report S/N 21 dB, FEC 0%, 0 lost)
+    Speed to DW1IRF-10: 16QAM Wide C -> QPSK Wide  (they report S/N 21 dB)
+
+The down-step cites no losses and no FEC figure because there were none. Each
+round trip costs a transmission, and two of the five test messages ran at
+840-875 bps where the other three managed 1335-1466.
+
+What tripped it: `link_snr_db` reports `min(preamble, carriers + 14)`, so
+"S/N 21 dB" was the carrier figure -- a per-carrier EVM median near 7 dB,
+under DOWN_CARRIER_DB's 12 for that rung. And the carriers read low because
+DW1IRF's receive mangles AMPLITUDE but not phase: its 16QAM Wide C carriers
+run 1031 Hz at 6.9% and 2062 Hz at 3.7%, while QPSK Wide over those same
+carriers is 0.0-0.4%. The coded mode's FEC absorbed all of it and delivered
+every frame.
+
+DOWN_SNR_DB and DOWN_CARRIER_DB predict whether a mode OUGHT to work.
+`n_bad` and `fec_max_pct` record whether it DID. When a report says the mode
+delivered flawlessly -- nothing lost, not one byte of the FEC budget spent --
+the prediction is wrong about this path, and acting on it costs throughput.
+So a flawless report no longer triggers the predictive step down.
+
+The rule is deliberately narrow, because a broad version broke two older
+tests that were right:
+
+- **Coded modes only.** A coded rung exists precisely to deliver where the
+  carriers are too poor for the uncoded one, so a low carrier reading there
+  is not news. In an uncoded mode it really does predict the next frame
+  failing, and "16QAM Wide steps down to QPSK Wide below 20 dB" stands.
+- **The carrier trigger only.** A preamble S/N under DOWN_SNR_DB means the
+  signal itself is going away -- a fade, which carries into the next frame.
+  Carrier EVM low while delivery is perfect is distortion the FEC is
+  absorbing: a standing property of the path, not a trend.
+
+It cannot let the ladder climb on luck. UP_SNR_TO and UP_CARRIER_TO are
+untouched, so this only lets a mode that is already working stay where it is;
+the moment anything is lost or the FEC starts working for its living, the
+existing triggers step it down exactly as before.
+
+Also recorded by this run: DW1IRF decoded 16QAM Wide C for the first time
+(73 frames), which retires the theory that its path cannot carry amplitude
+modes at all. It carries them -- poorly, and only with coding.
+
+## v0.9.173 — the gain advice learns about the noise floor
+
+Field (4I1JKA, 2026-11-29). The v0.9.171 caller-levels section told that
+gateway to raise its RX gain from +27 to +31 dB. Taking that advice would
+have put its idle noise floor at 0 dBFS -- hard clipping on hiss alone, with
+no headroom left for a signal.
+
+The blind spot is structural. Callers are measured from decoded frames, so
+the sample only ever contains moments when a signal was present. The silence
+BETWEEN frames is never in it, and a receiver can therefore be drowning in
+its own noise while every caller figure looks healthy.
+
+4I1JKA's raw input floor measured -31 dBFS in two runs a day apart, while its
+callers arrived at -39 (DV1UK) and -41 dBFS (DW1IRF) -- both of them BELOW
+the station's own idle noise. That is also why it turned away 2578 candidates
+for low preamble S/N, more than every other station in the network combined.
+
+Gain cannot fix that, because gain lifts the noise with the signal. So:
+
+- the floor, undone back to raw the same way caller levels are, now caps the
+  recommendation (`NOISE_FLOOR_CEILING_DBFS`);
+- when the floor is ABOVE the quietest caller, no gain is recommended at all.
+  Every setting is then a choice between clipping the noise and burying the
+  signal in it, and the report says so and names what to change instead --
+  the radio's volume, the squelch, the interface input.
+
+A station with a healthy floor sees no change whatsoever: DV1UK's +22 dB
+recommendation is identical with and without the floor known, and a missing,
+non-numeric or NaN floor is ignored rather than fatal.
+
+Also fixed: the second instance of the numpy truthiness trap, in the report's
+"unreportable store" fallback -- `v.get('freqs') or []`, single-quoted, which
+the v0.9.172 guard scan missed because it only looked for the double-quoted
+form. It sat inside a try/except that would have swallowed the raise and
+printed a misleading diagnostic. The guard now matches either quoting.
+
+## v0.9.172 — the band report stops blaming the radio for a bad evening
+
+Field (DW1IRF, 2026-11-28), three station reports from one test run. Two of
+them disagreed about the same hardware, and the one that was wrong was wrong
+for a reason worth fixing.
+
+DW1IRF's report accused the audio path again: a high-frequency tilt across
+the QPSK Wide carriers, 53 frames of it, the same verdict that was retracted
+twice before. 4I1JKA's report, from the same evening and the same band,
+settled it -- because that receiver carried BOTH Wide modes in one session:
+
+      16QAM Wide    151 frames    2062 Hz 0.1%    2531 Hz 0.1%
+      QPSK Wide      60 frames    2062 Hz 2.1%    2531 Hz 1.8%
+
+The same carriers, through the same radio and the same interface, an hour
+apart. A de-emphasis curve in the receive path cannot be clean for 151
+frames and tilted for 60. What differs is not the hardware but WHEN each
+mode runs.
+
+This is a selection effect, and it is built into how link adaptation works.
+QPSK Wide is the rung a struggling link falls back TO, so its frames are, by
+construction, the bad moments -- the deep fade, the mobile flutter, the
+distant station. And in any marginal frame the highest carriers fail first,
+because they always do: they are the ones with the least margin. So the
+fallback rung will show a tilt on a perfectly good radio, every time, and
+the report was reading that tilt as a hardware fault.
+
+Three conditions now have to hold before the band report may accuse the
+audio path:
+
+- the mode is not the lowest Wide rung (`_is_fallback_rung`), because that
+  rung's frames are selected for being bad;
+- at least 150 frames, so a handful of fades cannot carry the verdict;
+- no faster Wide mode in the same report ran cleaner over the same carriers
+  (`_faster_wide_seen`) -- if one did, the receive path is fine and the
+  tilt belongs to the conditions.
+
+On this run the new rule reports DW1IRF's tilt as what it is -- marginal
+frames on the fallback rung -- and leaves both gateways' 16QAM Wide bands
+described as clean across the full range, which is what they measured.
+
+Also fixed: `_faster_wide_seen` reintroduced the numpy truthiness trap that
+v0.9.167 removed two days earlier. `t.get("freqs") or []` asks an array for
+its truth value and raises, silencing the whole band section. The guard test
+in `test_band_report.py` now scans code rather than the whole file, so the
+comment that documents the trap no longer trips it.
+
+## v0.9.171 — a gateway's RX gain, judged against everyone who calls it
+
+Field (DW1IRF, 2026-11-27), on how a gateway should be tuned: "do we again
+auto tune to just one other Gateway and then it auto tunes per the stations
+that connects as it remembers?"
+
+It does not, and it cannot: a gateway has ONE set of levels for every caller,
+because the gain must be set before anyone calls. Per-station levels are for
+when the gateway calls OUT, and for user stations tuning to gateways. That
+part of the design is right and is unchanged.
+
+But TX level and RX gain are not the same kind of setting, and the station
+treated them the same. TX level is where this station's audio clips its own
+modulator -- a property of its own hardware, not of who is listening, so one
+value for all callers is correct. RX gain depends on how loud the CALLERS
+arrive, and they arrive at wildly different strengths. One ping against one
+partner on one day is poor evidence for a figure that governs everyone, and
+until now it was the only evidence there was.
+
+The asymmetry in consequences runs the wrong way for an emergency network.
+Too much gain clips the strongest callers; too little loses the weakest --
+and the weak ones are the portable, low-power, wire-in-a-tree stations that
+need a gateway most.
+
+So `caller_levels.py` keeps what every station sounds like at this receiver
+BEFORE its own gain, which is the part that belongs to the caller and the
+path and stays true when the gain changes. The report then says what gain
+would suit them all:
+
+    Callers heard, and the RX gain that would suit them (a gateway uses one
+    gain for every caller):
+      3 stations heard, 120 frames. Levels before your RX gain:
+        DV1UK         -18 dBFS typical (-21 to -15, 40 frames)
+        4I1JKA        -34 dBFS typical (-37 to -31, 40 frames)
+        DU3FS         -52 dBFS typical (-55 to -49, 40 frames)
+      Your RX gain +24 dB puts DV1UK at +6 dBFS and DU3FS at -28 dBFS.
+        DV1UK has peaked at +22 dBFS -- that is clipping, and a clipped frame
+        is lost however strong it was.
+      -> -8 dB would be better: it keeps DV1UK, your loudest caller, off the
+         ceiling. DU3FS drops to -60 dBFS, which is the price of not clipping
+         the loud one.
+      Nothing has been changed. A gateway runs unattended, so the gain is
+      yours to set.
+
+It recommends and never applies. A gateway is unattended by definition, and
+a gain that changes itself at three in the morning during an activation is
+not something to write lightly. It also waits for real evidence -- two
+stations and thirty frames, five per station -- so one loud neighbour cannot
+set the gain for the whole network, and it drops a station not heard for a
+month, which says nothing about today's antenna.
+
+TX stays procedural: tune against a second partner occasionally and compare.
+If two partners disagree by more than a few dB, one of them has a sick
+receiver rather than your level being wrong -- and DV1UK's own report, with
+a -5 dBFS noise floor and 1780 rejected candidates, is a live example of a
+station that would mislead a sweep.
+
+## v0.9.170 — Auto-Tune's last word is now as good as its decision
+
+Field (DW1IRF, 2026-11-27): "during the tuning process there are times we see
+a good result but at the end of the auto tune process, it will leave it with
+a result where some maybe yellow or even red status, then saves it at the
+end... for those stations that should have a good result but due to our
+existing tuning process gets a bad result then it would be bad for that
+station."
+
+The CHOICE was never the problem. `txtune_choose` takes the best MEAN of
+several pings at each level, prefers the loudest within a dB of the best, and
+keeps the current level unless something beats it by two. That logic is
+sound and this release does not touch it.
+
+The last word was the problem. Since v0.9.16 the run ended with ONE ordinary
+ping, to stop the window showing the final sweep level (often a deliberately
+quiet one, yellow). But one ping is a single sample of a figure that moves
+several dB between frames -- so it can land yellow or red on a level that is
+genuinely the best of those tried, which is exactly what he watched happen.
+Worse, `_send_ping()` with no modulation uses BPSK when Auto is selected
+(v0.9.41), while the sweep measures QPSK Wide: the number left on screen was
+not even in the same units as the decision behind it.
+
+So the confirmation now matches the decision. Three pings, in the mode the
+sweep used, averaged -- and the result is stated against what the sweep
+measured for that level:
+
+    Confirmed TX 28% to DV1UK-10: data carriers 13 dB (good) over 3 check
+    pings -- matches the 13 dB measured while tuning.
+
+Where they disagree by 4 dB or more it says so, and says the level kept is
+still the best of those tried, so a worsening band does not read as a failed
+tuning. Where no check ping comes back, the level stands and is reported as
+unverified rather than silently.
+
+In his own numbers: a confirming ping that happened to read 5 dB would have
+left a RED box as the last thing on screen; averaged with two ordinary ones
+it reads 11 dB, which is not red. That single case is in the tests.
+
+## v0.9.169 — the band report was measuring WHEN a mode is used, not the band
+
+Field (DW1IRF, 2026-11-27), the run straight after he saved his tuned levels.
+It carried both Wide modes, over the SAME carriers:
+
+    QPSK Wide    (20 frames)  2062:4.5%  2250:2.8%  2531:4.1%   "tilted"
+    16QAM Wide C (35 frames)  2062:0.1%  2250:0.1%  2531:0.1%   clean
+
+16QAM needs a BETTER signal than QPSK, so a band rolled off at the top would
+fail there first. It was spotless. His receive band is fine all the way to
+2531 Hz, and it always was.
+
+What the report had found is a selection effect of its own making. QPSK Wide
+is the mode the rate control drops TO when a link is struggling, so that
+bucket holds only bad-moment frames -- and in a marginal frame the top
+carriers go first, because they are always the weakest. Reporting per
+modulation and judging each bucket alone turns "this mode is used when things
+are bad" into "this band is bad".
+
+I called it a de-emphasised audio tap in 0.9.165 and repeated it to him as
+hardware advice across three reports, with a slope and an octave figure to
+make it sound settled. He asked whether anything in the last test was worth
+changing before he rewired a radio in Navotas. It was.
+
+The verdict now has to earn itself. If another mode over the same carriers
+runs the top clean AND needs at least as good a signal, the band is declared
+fine and the mode that proves it is named -- an EASIER mode being clean
+proves nothing, so narrow QPSK's clean band cannot clear a wide one. Under
+40 frames it says plainly that this is not evidence about the band on its
+own. Only a tilt over enough frames, with nothing sharing those carriers
+doing better, now points at the receive audio path.
+
+### What the levels were worth
+
+The same run, the other half of the story: after Auto-Tune and SAVE on his
+side, DV1UK started sending him Wide for the first time.
+
+    from DV1UK-10   before: QPSK 92%, BPSK 8%, Wide 0%
+                     after: QPSK 88%, 16QAM Wide C 11%
+    delivered receive  ~800 bps -> 1720 bps
+
+4I1JKA, which has not been tuned, is still QPSK 84% / BPSK 16% and delivers
+642 bps to his 1720 from DV1UK. The levels were the story; the band never
+was.
+
+## v0.9.168 — the Ping window says when the levels on screen are not the saved ones
+
+Field (DW1IRF, 2026-11-27). He ran Auto-Tune to DV1UK, dialled in TX 28% and
+RX 24 dB, and did not press Save. The header still read `Saved levels: RX +27
+dB, TX 12% (2026-11-27)`. So when DV1UK pinged BACK a few minutes later, his
+station answered at the SAVED 12%:
+
+    from DW1IRF, sliders at 28%   DV1UK hears you   S/N +24   Data +12  green
+    from DV1UK, he replies at 12%  You hear DW1IRF   S/N +12   Data  +5  RED
+
+Twelve dB on the same link in the same evening, and his data carriers in the
+red at the far end, because of one unpressed button. The two screenshots
+contradicting each other is what made it findable at all.
+
+A gateway auto-saves and announces `APPROVED: Saved for ...` in bold.
+Everyone else got `Ping again after a change to see the effect. Press Save
+(above) to keep these levels for this station.` -- grey, permanent, and
+indistinguishable from boilerplate whether anything is pending or not. That
+asymmetry is how a station runs yesterday's levels all day, and the saved
+levels are the ones it answers every caller with.
+
+The saved-levels line now says so, where the levels are shown, and in red:
+
+    Saved levels: RX +27 dB, TX 12% (2026-11-27)  --  NOT SAVED: the sliders
+    say RX +24 dB, TX 28%. Press Save, or this station keeps transmitting at
+    the saved levels.
+
+Only the levels that actually differ are named, a station with nothing saved
+is not nagged about a mismatch, and pressing Save clears it at once.
+
+Two notes for whoever touches this next. The traces fire while the window is
+still being built, so the lookups read `self.__dict__` directly: `getattr` on
+a Tk subclass goes through Tk's own `__getattr__`, which delegates to
+`self.tk` and recurses until the stack ends -- the first version of this
+crashed the offline suite with exactly that. And the whole thing is wrapped:
+a warning label must never break the window it warns in.
+
+### A correction to 0.9.167's analysis
+
+I told him the ping only probes the narrow band and therefore could not see
+the receive tilt. Wrong: `txtune_mode()` picks QPSK Wide whenever both ends
+hear each other well, so those "Data +13 dB" figures are real Wide-carrier
+measurements -- and 13 dB on the weakest Wide carrier is good. That sits
+oddly against the band report's 3-6% errors on the top carriers, which came
+from 15 frames. The narrow S/N slope (805 frames, 5.4 dB per octave) stands;
+the Wide figures want more frames before anyone rewires a radio for them.
+
+## v0.9.167 — the air rate on screen, and two of my own mistakes
+
+Field (DW1IRF, 2026-11-27): "Did we indeed get to as fast as 5,167 bps? Our
+speed gauge is only tops 3k and I am not sure I even saw it goes up to the 3k
+limit." He was right to ask and the gauge was right. The gauge shows
+`rate_bps()` -- payload DELIVERED over a rolling window, which peaked at 1390
+bps that run. 5167 was the air rate: what the modulation carries while the
+carrier is keyed. I quoted a capability as an achievement.
+
+Then: "does the VARA FM speed status where it just shows 566, 1188, 2390,
+3188, 4252, 5668 ... is the actual (delivered) speed like what our Speed
+gauge measures, or it seems to me it just shows the top speed of each level?"
+A fixed ladder of repeating values is not a measurement, so it is almost
+certainly the level's nominal rate -- the equivalent of our air rate, not of
+our gauge. Which means his comparison was reading VARA's label against our
+delivered figure, two different quantities, and the honest comparison is the
+one he was already making: time to pass the same message. By that measure
+SARA FM is level with VARA FM and sometimes ahead.
+
+So both numbers now show, side by side: `TX 1390 bps  ·  air 5400 bps (16QAM
+Wide)`. `ofdm_core.air_bps()` works it out from SAMPLE_RATE / N_SYM, the
+carriers in use and the convolutional rate, and agrees with the hand figures
+to the bps: 900, 1800, 2700, 3600, 5400, 6075, 8100. The gap between the two
+is the overhead, which is where the remaining speed is.
+
+### The band report's fault, which 0.9.166 printed instead of hiding
+
+    (could not be worked out: ValueError: The truth value of an array with
+     more than one element is ambiguous. Use a.any() or a.all())
+
+`not freqs` on a numpy array. Carrier statistics arrive as numpy arrays and
+the tests built them from Python lists, so the tests passed on a shape the
+program never sees. They now build them the way `_note_carriers` does.
+
+That is the whole value of 0.9.166: one line in the report turned a silent
+third failed run into a named bug.
+
+### The clock rule could never have passed
+
+0.9.163 called a figure settled only if the per-frame spread was under 40
+ppm. DW1IRF's three gateways came back at spreads of 73, 91 and 94 ppm over
+43 to 294 frames -- all dismissed as "disagree too much to trust". But the
+premise of the whole module, written above CLOCK_FIX_MIN_PPM, is that one
+frame is good to about +-100 ppm. A spread near 100 is the HEALTHY reading. I
+had written a test the measurement could never pass, and so the module could
+never answer the question it exists to answer.
+
+What a correction acts on is the mean, and how well the mean is known is the
+standard error. At 294 frames DW1IRF's -19 ppm was known to +-5 ppm. That is
+now the test, with the spread watched only for scatter far beyond what the
+measurement itself explains. On his own data all three gateways settle, and
+the answer is useful: his station and all three agree within -27 to +63 ppm,
+so clock offset is NOT what caps transmission length on these links -- which
+is the first real evidence that the batch cap could come up.
+
+## v0.9.166 — a diagnostic that fails silently is worse than none
+
+Field (DW1IRF, 2026-11-27), first run with reports from BOTH ends of the
+same link. The two corroborate each other to within 1%:
+
+    DW1IRF sent      5167 bps air   DV1UK received   5106 bps air
+    DV1UK  sent      2000 bps air   DW1IRF received  2007 bps air
+
+His transmit has climbed from 3446 bps on 2026-11-26 to 5167, and is now
+reaching 64QAM Wide C for a quarter of its bytes -- the top of the ladder is
+no longer out of reach. The other direction has not moved: 89% of what DV1UK
+sends him is still plain QPSK. The asymmetry is now 2.6 to 1.
+
+And the section added in 0.9.165 to explain exactly that -- **Receive band,
+whole run** -- printed nothing at all in his report, from a run that logged
+twenty carrier checks. The caller wrapped it in `except Exception: pass`, so
+the report could not say whether there was no data or a fault. A whole test
+run went by without the one measurement it was built to take.
+
+It now always prints its heading, and when it has nothing it says which:
+no accumulator, no frames carrying carrier statistics, data present but
+unreportable (with the shapes), or the exception itself. Four of the band
+report's tests now hold it to that.
+
+### What the gateway's own report shows
+
+DV1UK's figures, which no amount of looking at DW1IRF's logs could give:
+
+    Noise floor      DV1UK  -5 dBFS      DW1IRF  -40 dBFS
+    Rejected cands   DV1UK  680          DW1IRF  11
+
+Thirty-five dB hotter, and sixty times the rejected candidates: 425
+snr_too_low_for_mode, 207 low_header_confidence, 24 implausible_length. Its
+received signal level is fine (-15 dBFS), so this is not the signal -- it is
+what the receiver hears BETWEEN signals. That is an open squelch putting
+full-scale FM hiss into the sound card, and the detector spends the whole run
+finding candidates in it. Worth DV1UK's sysop closing the squelch or taking
+audio from a point that is quiet when the channel is.
+
+Also, from its side: DV1UK made FOUR rate decisions toward DW1IRF in the
+entire run, against dozens the other way. Its own carrier checks fault the
+BOTTOM of the band (750 Hz 5.7%, 938 Hz 6.0%, 1031 Hz 3.9%) -- the opposite
+tilt to DW1IRF's, and another sign of a level problem rather than a path one.
+
+### Not a modem fault, again
+
+DW1IRF's clock figures now file under the right station, and say something
+useful: DV1UK +21 ppm over 418 frames, mean known to +-6 ppm. The two sound
+cards agree closely, so clock offset is NOT what limits transmission length
+on this link. The 115 ppm spread on the per-frame figures is measurement
+noise, which is what the module is built to tell apart from a moving clock.
+
+## v0.9.165 — his receiver is the slow half, and the report now says so
+
+Field (DW1IRF, 2026-11-26): a full test matrix, five message sizes, both
+directions, two gateways. The headline is in the asymmetry.
+
+    What WE send THEM   16QAM Wide C 84%, QPSK Wide 14%  -> 3446 bps air
+    What THEY send US   QPSK 90%, BPSK 8%, Wide 2%       -> 1755 bps air
+
+Exactly half, and his own table shows it: sending runs 1000-1100 bps
+delivered, receiving 490-720. All four gateways announce they decode 16QAM,
+64QAM and coded, so nothing is being refused. They believe what his receiver
+reports about their signal, and his receiver is right: the one Wide-mode
+carrier check in the whole report reads 2062 Hz at 8.2% bit errors and S/N
+5 dB, 2344 Hz at 6.7%/3 dB, 2531 Hz at 7.1%/3 dB, while the bottom of the
+band is clean. The Wide-only carriers above 1875 Hz are dead.
+
+So the de-emphasised audio tap is not a side issue after all, and it is not
+costing him a few percent. It halves everything he receives -- and receiving
+is the direction that matters for collecting mail. I had this backwards
+twice: I analysed a SENDING session, where his receive path never comes into
+it, and concluded the tap was third on the list.
+
+That evidence was one check out of twenty-four, buried mid-log, which is why
+it took three rounds to find. The station report now carries **Receive band,
+whole run**: bit errors per carrier accumulated over the entire session, with
+a line saying in plain words whether the top of the band is far worse than
+the bottom, which is what a de-emphasised tap looks like, and that this is
+why far stations keep to the slower modes when sending here.
+
+### The clock measurement from 0.9.163 was filed under the wrong station
+
+His report:
+
+    ID        +100 ppm (spread 56, 16 frames, range -10 to +193)
+    DW1IRF     -8 ppm (spread 70, 14 frames, range -131 to +95)
+    WIDE1     +10 ppm (spread 14, 2 frames)
+
+None of those are gateways. `ax25_hops` returns `(next_hop, heard_from,
+digis)` and 0.9.163 used `[0]` -- the address the frame is going TO. So
+everything received was filed under DW1IRF (the addressee: us), and the
+beacon destinations ID and WIDE1 became stations. Four gateways' sound cards
+averaged into one bucket, which is precisely what a 70 ppm spread over a
+-131 to +95 range means.
+
+It is `[1]` that says who transmitted. Through a digipeater that is the
+digipeater, which is correct: the clock being measured belongs to whoever
+keyed up.
+
+### Also seen, not a modem fault
+
+A 4:19 session with DX1FLR-10 moved 158 bytes: a perfect 41.6s / 4.2s
+alternation of both stations' AX.25 retry timers, at S/N 22-23 dB with FEC
+0%. Both ends alive, polling each other, neither sending anything. That is
+the application layer, and it matches DW1IRF's earlier report of DX1FLR-10
+answering "Welcome to DX1FLR. Type ? for help." instead of forwarding -- that
+gateway does not hold a BBS user record for his callsign.
+
+## v0.9.164 — the Windows build takes clock_stats with it
+
+`build_exe.bat` names its modules explicitly (`--hidden-import fec_cc
+--hidden-import session_stats ...`) and 0.9.163's new `clock_stats` was not
+among them. Caught before a build rather than after: the station that needs
+these measurements most is DW1IRF's Windows PC running Winlink Express, so a
+frozen build without the module would have wasted the trip.
+
+## v0.9.163 — measuring the thing that actually limits the speed
+
+Field (DW1IRF, 2026-11-25). A 10 kB message to 4I1JKA on a clear channel:
+1:41, zero retries, nothing waiting on retry timers -- and 971 bps. Then:
+"I am not sure how VARA FM can use a higher speed even though using the same
+setup we have now... in Vara FM we go speed up to 9600 > 5500 > 4400 > 2200
+to finish the same 10kb message."
+
+He was right and I was wrong twice over.
+
+First I blamed the audio tap. The tilt is real (562 Hz at S/N 17 dB, 1781 Hz
+at 0-2 dB, the same shape in all nine carrier checks) and it does gate the
+faster rungs -- UP_CARRIER_TO wants the weakest data carriers at 19-24 dB.
+But it is not what costs the session. Where the 101 seconds went:
+
+    actually sending data    32 s   32%
+    keying silence           30 s   30%   (0.75 s x 40 transmissions)
+    waiting -- acks, theirs  39 s   38%
+
+16QAM Wide C, the mode he was already in, carries 3600 bps on the air after
+FEC. He delivered 971. The modulation was never the limit; a third of the
+session was spent transmitting at all.
+
+Then I proposed raising MAX_BATCH_BYTES to the AX.25 window, which would be
+worth about a fifth of the session -- and the comment above that constant is
+the record of exactly that experiment failing on the air. A 1780-byte burst
+failed CRC repeatedly with drift swinging -110 to +170 degrees at quality
+0.95; 500 bytes failed too, at drift_deg=-89.975, right on the quadrant
+boundary. The cap is DURATION, and the limit is the two stations'
+sound-card clocks running at different rates. His own log says
+clock_ppm_est=160 -- above the 150 ppm that 250 bytes was validated against.
+
+So the batch cap cannot move until the clock offset is corrected, and that
+is where the real finding is: the receiver MEASURES the offset on every
+candidate (preamble_ppm, from the four preamble repetitions) and then does
+nothing with it below CLOCK_FIX_MIN_PPM = 500. That floor is right for one
+frame, which is only good to about +-100 ppm, and two field incidents
+(DW3TDJ 0.9.53, DV1UK 0.9.58) show what a wrong correction does: the station
+goes deaf to everyone until it is restarted.
+
+It is the wrong floor for fifty frames. A sound card's offset is a constant,
+so the error in the mean falls as 1/sqrt(n): fifty frames put a 160 ppm
+offset inside +-20 ppm, which is well under the floor's own uncertainty.
+
+`clock_stats.py` keeps that average per station, and the station report now
+carries it with the spread, the standard error, the sample count and the
+range -- and says in plain words whether the figure is trustworthy yet, or
+whether a wide spread means the MEASUREMENT is noisy rather than the clock
+moving. It corrects nothing. It is the evidence that decides whether
+correcting below the floor, and then lengthening transmissions, is safe with
+a given station. Decoded frames now carry their own estimate
+(`DecodedFrame.clock_ppm_est`), which was measured all along and kept only
+on the frames that FAILED.
+
+The report also gains **Far stations' decoders**: what each peer announced it
+can decode, and the fastest rung that allows. A station that never
+advertises 64QAM pins us at 16QAM however good the link is, and nothing in
+the report said so -- which is half of why the VARA comparison was puzzling.
+
+`test_clock_stats.py` (19 checks, run from the offline suite) holds the
+module to the premise: the per-frame scatter stays wide while the mean lands
+on the true offset, and nothing is called settled until there is enough
+agreeing evidence to act on.
+
+### Still to do, in order
+
+1. His TX delay is 600 ms -- SARA FM's safe default, not a fast one. 40
+   transmissions x 0.75 s is the 30% above. Testing 250-300 ms costs nothing.
+2. Apply the averaged correction below 500 ppm, gated on sample count and
+   spread, reusing the existing trial/confirm/revert machinery.
+3. Only then raise the batch cap -- with a capability bit, since
+   MAX_RX_DATA_BYTES_QAM16 = 860 means every existing station drops a bigger
+   burst in silence.
+4. The audio tap and 64QAM: still real, worth about 9 s of his 101.
+
+## v0.9.162 — the docs catch up
+
+No change to the code. The documents say what the station now does.
+
+`docs/RASPBERRY_PI.md` gains **Using the mail page** (several recipients and
+the semicolon that separates them, Disconnect and why it takes ten seconds, a
+message marked Forwarded that was refused, the page's own stale-copy bar) and
+**Shutting down** under the day-to-day commands, with the reason the order
+matters rather than just the command.
+
+The install guide volunteers follow -- "PAREDN Pi station — first install" --
+gains the same three subsections under step 10, **Shutting the station down**
+under the field Wi-Fi step, five more rows in the troubleshooting table, and
+current bundle filenames: it still showed the old date-named zips.
+
+## v0.9.161 — Shut down and Restart from the webmail
+
+Field (DW1IRF-5), after being walked through stopping the stack by hand:
+"probably best to put shutdown button on our webmail gui so when a station is
+done in the field it will be easy for them to get a good shutdown."
+
+Right, and the reason is that the ORDER matters and nobody in the field has a
+terminal. Two separate things need protecting:
+
+The MAIL. LinBPQ writes its message database and DIRMES.SYS as it works.
+Killed mid-write, the index can describe messages that are not there. So it
+is stopped first, alone, and given up to twenty seconds to finish.
+
+The SD CARD. Linux holds written data in RAM before it reaches the card, and
+the card's controller holds it again. Power cut with those buffers dirty is
+the usual way a Pi card is wrecked, and it takes the filesystem rather than
+one file. So the writes are synced and the halt is left to systemd, which
+unmounts properly. `poweroff -f` would skip exactly the step that matters.
+
+`pi/paredn-powerdown.sh` does that in order, and `install_pi.sh` installs it
+root-owned with a sudo rule that names the script and its two arguments and
+nothing else -- a rule that let the webmail run anything would turn a
+convenience into a way in. The rule is checked with `visudo -cqf` before
+being put in place, because a bad file in sudoers.d breaks sudo for everyone,
+including the operator who would have to repair it.
+
+`pi/tests/test-powerdown.sh` replaces systemctl and sync with recorders and
+runs the script for real, so the order is actually observed rather than read:
+LinBPQ, modem, webmail, sync, sync, systemd poweroff. It also holds the
+installer to the narrow rule, visudo, and root ownership.
+
+## webmail v1.21.0 — the button for it
+
+In Settings, under Station power: Shut down and Restart. Not on the connect
+bar, where a thumb would find it, and behind a confirmation that says the
+part that cannot be undone -- nothing here can turn the station back on, and
+if you are on the station's own Wi-Fi that goes with it.
+
+The station is asked first whether it can do this at all (`GET
+/station/power`), and the section stays hidden where the sudo rule was not
+installed: a control that cannot work should not be on the page. The answer
+is cached, except a "no", which is re-checked in case the installer is run
+while the webmail is up.
+
+The reply is sent BEFORE the script runs, since the machine that would answer
+is the one going down -- and the page treats the station going quiet
+mid-request as success, because that is what success looks like from a phone.
+
+## v0.9.160 — carries webmail 1.20.2
+
+No change to the modem.
+
+## webmail v1.20.2 — one disconnect at a time, and you can see the wait
+
+Field (DW1IRF-5): "The disconnect once used and then at some time between 10
+seconds a connect request is made again, this gets the webmail in idle and no
+connection is made to the Gateway, is there a way for the disconnect to
+disappear when used and then appear if the function again is ready and
+available? This way the user won't be able to clicked the disconnect and add
+more delays."
+
+He could press it again mid-disconnect because `showDrop` runs every three
+seconds from the session watcher and set `disabled = false` each time,
+undoing the click's own guard. A second press starts a second ten second
+hold on top of the first, and takes the connect script away again while the
+first run is in the middle of putting it back -- which is how an entry ends
+up empty with nobody holding it, and the station idle with nothing dialling.
+
+So while a disconnect is in flight the button belongs to the disconnect.
+Greyed, counting down, and not hidden: v1.18.x hid this button and he could
+never find it, and a control that vanishes teaches nothing about why. The
+countdown also answers the rest of his question -- the wait is visible, and
+so is the moment it is ready again.
+
+Two more things fell out of it:
+
+A state change made DURING those ten seconds used to be lost. A session
+ending mid-disconnect called `showDrop(false)`, the guard dropped it on the
+floor, and the button sat looking live with nothing to disconnect from. What
+was asked for is remembered now and applied when the countdown ends.
+
+And the page's own button only guards the page that pressed it. A second
+phone, a second tab or a reload can post the same request, so the station
+takes one disconnect at a time and tells the others how many seconds are
+left rather than starting anything.
+
+`tests/drop.test.js` drives the real page through it: pressable, pressed,
+refused while counting, its own label back, pressable again. `dropsession.
+test.js` posts a second disconnect 800ms into the first and holds the
+station to refusing it while still finishing the first properly.
+
+## v0.9.159 — carries webmail 1.20.1
+
+No change to the modem.
+
+## webmail v1.20.1 — the To box agrees with its own advice
+
+Field (DW1IRF-5), straight after 1.20.0: "while typing the email address a
+suggestion shows up and pick it for the email address the comma disappears
+from the TO: box, it again just shows space. Although if manually done it
+would keep the comma in the address line."
+
+He is right to flag it. 1.20.0 accepts spaces, so picking a suggestion still
+sent correctly -- but the box was putting back the very thing that had just
+silently broken multiple recipients for him, and an operator who has been
+bitten by spaces should not watch the page reintroduce them. A control that
+contradicts its own advice is not a cosmetic problem.
+
+Everything that writes the To box now writes "; ": picking a suggestion, and
+the address book's add button, which had the same space. The suggestion
+matcher also treats a space as a separator, which it did not before -- with
+two addresses in the box it was taking the whole line as the search term, so
+the suggestions stopped appearing after the first recipient.
+
+`tests/recipients.test.js` now checks every writer of that box, and that the
+matcher finds the word being typed after a semicolon, a comma or a space.
+
+## v0.9.158 — carries webmail 1.20.0
+
+No change to the modem.
+
+## webmail v1.20.0 — several recipients, and where they actually go
+
+Field (DW1IRF-5): "whenever I send to multiple addresses, it doesn't get
+received although it says in the session that (FS Y), the status on the sent
+message in the Sent in-Box is (PF)... In the TO: box, when I add a multiple
+email address I use comma or semi colon and it becomes spaces."
+
+The spaces were the fault, and they were ours. BPQ32's New Message handler --
+SaveNewMessage in WebMail.c, which is what the compose form posts to --
+separates recipients on a SEMICOLON and nothing else:
+
+    HDest = _strdup(WebMail->To);
+    while (HDest && HDest[0]) {
+        HDestRest = strlop(HDest, ';');
+        ...
+        HDest = HDestRest;
+    }
+
+So "a@x.com b@y.com" was never two recipients. It was one recipient whose
+address has a space in it, which came out as to=A via="X.COM B@Y.COM" -- an
+address that cannot exist. The CMS has no quarrel with a message it is
+offered, so the proposal was accepted, FS Y came back, BPQ32 marked it
+forwarded, and nobody received anything. Every part of that is working as
+built, which is why it was invisible. (A second handler, for template forms,
+splits on " ;" and would have forgiven us. Plain messages do not use it.)
+
+Verified on real LinBPQ 6.0.26.1 by posting both forms at its own WebMail
+and reading its message directory afterwards:
+
+    K6IRF@YAHOO.COM DW1IRF@WINLINK.ORG  K6IRF  K6IRF  28_K6IRF   (space)
+    K6IRF@YAHOO.COM                     K6IRF  RMS    26_K6IRF   (semicolon)
+    DW1IRF@WINLINK.ORG                  K6IRF  RMS    27_K6IRF   (semicolon)
+
+One message addressed to nowhere, against two addressed to the gateway. The
+page now takes whatever the operator types -- comma, semicolon, space, or a
+line break from a paste -- and hands BPQ32 the one separator it reads. The
+placeholder shows semicolons too; the old one taught spaces.
+
+### The second fault, found while proving the first
+
+With the separator fixed, his two addresses still went different ways:
+
+    k6irf@yahoo.com      -> to K6IRF   (the local BBS -- it never leaves)
+    dw1irf@winlink.org   -> to RMS     (out through the gateway)
+    RMS:k6irf@yahoo.com  -> to RMS     (out through the gateway)
+
+SaveNewMessage decides with
+
+    if (strlen(HDest) > 6 || !CheckifPacket(Vptr))   // treat as email
+
+and "k6irf" is five characters, while CheckifPacket calls the last element of
+yahoo.com a continent or country. Both halves of the test fail, so the
+message is filed as packet mail for a local user, with no warning at all. A
+callsign-shaped local part is exactly what a radio operator uses for their
+own webmail, so this is not an edge case for us.
+
+An explicit RMS: prefix skips that test, so the page now adds one to an
+internet address whose local part is six characters or fewer -- and only
+where the station HAS a gateway entry to route through, because without one
+RMS: would queue the message to nobody, which is worse than the wrong
+mailbox. A packet address (no dot, or hierarchical and ending in a continent
+such as .ASIA), a long local part BPQ32 already gets right, and anything the
+operator has prefixed themselves are all left exactly as typed.
+
+Both are in `tests/recipients.test.js`, which reads the page's own separator
+and its own routing function rather than a copy that could drift.
+
+### For G8BPQ
+
+A fourth finding for the list: SaveNewMessage splits recipients on ';' alone
+while the template-form path splits on " ;", and the strlen(HDest) > 6 test
+sends mail for a short callsign-shaped internet address to a local user.
+
+## v0.9.157 — carries webmail 1.19.3
+
+No change to the modem.
+
+## webmail v1.19.3 — a station being helped must not look misconfigured
+
+Field (DW1IRF-5): "I connected to DV1UK-10 and then in the middle of
+connection I did the disconnect, then shows this (No gateways to call: the
+RMS entry's connect script is empty. Add one in Mail Mgmt > Forwarding, for
+example "C 1 DV1UK-10".)"
+
+Nothing was wrong with his station. v1.19.2 takes the connect script away for
+about ten seconds so the node has no next line to dial, and the connect bar
+read the entry during that window and reported exactly what it found. Of all
+the things that line could do, sending an operator off to edit his forwarding
+in the middle of a disconnect, with mail still to send, is the worst.
+
+The hold is now recorded in the proxy, and anything that reads the entry
+while it is in force is told what the script WILL be again rather than the
+gap we made on purpose. The bar keeps its gateways throughout, and the
+station reports `holding` so the page can say "finishing the disconnect"
+instead of crying misconfiguration. A hold that somehow outlives its drop
+puts the script back after forty-five seconds regardless.
+
+Mutate `listGateways` to report the gap honestly and `dropsession.test.js`
+fails with his symptom exactly: no gateways, empty script, mid-disconnect.
+
+Also worth recording, from the same run: "I used it in an ongoing good
+connection where it is transferring files and would take a bit of back and
+forth TX and RX before it fully disconnects... while on a non responding
+Gateway a disconnect is easily made." That is right, and it is AX.25 doing
+its job. A healthy link has frames outstanding and a window to close, so the
+DISC waits its turn behind them and is acknowledged; a dead one has nothing
+in flight to finish. The wait is the protocol being honest, not the button
+being slow.
+
+## v0.9.156 — carries webmail 1.19.2
+
+No change to the modem.
+
+## webmail v1.19.2 — a connect script is a list of things to TRY
+
+Field (DW1IRF-5), six seconds after pressing Disconnect:
+
+    09:14:19 <RMS  DISCONNECTED
+    09:14:25R Pause Ok
+    09:14:25R C 1 DX1FLR-10
+
+"You will notice that it seems like it is going through the script of the
+RMS." It was, and that is the node doing exactly what it is configured to do.
+A connect script is a list of alternatives to try, and a circuit that
+disconnects looks to BPQ32 exactly like a gateway that did not answer -- so
+it runs ELSE, PAUSE 5, and dials the next line. Hanging up ends a CIRCUIT. It
+cannot end a RUN, because ending one line of the script is what the script is
+written to survive.
+
+Nothing on the node's side says "stop forwarding". What does stop it is an
+entry with nothing left to dial. So Disconnect now takes the entry's connect
+script away first, hangs up, watches for about ten seconds and closes
+anything that opens in the meantime, and then puts the script back. A run
+cannot step to the next line because there is no next line.
+
+The original goes into the restore file before it is taken away, so a process
+that dies in those ten seconds still puts it back at the next start -- the
+same safeguard the gateway calls have had since v1.13.0. Where a gateway call
+had already narrowed the entry, what goes back is the station's own list, not
+the single line that call left behind.
+
+It takes about ten seconds, so the page says so rather than letting the
+operator press it again.
+
+The stand-in node in the tests now walks its script after a disconnect, the
+way a real one does, behind `/_test/walkscript`. Leave the script in place
+instead of taking it away and `dropsession.test.js` fails with the field's
+own symptom: RMS dialled again, seconds after being told to hang up.
+
+## v0.9.155 — carries webmail 1.19.1
+
+No change to the modem.
+
+## webmail v1.19.1 — a Disconnect that leaves the station ready
+
+Field (DW1IRF-5), the first session that actually hung up: "once I send the
+disconnect it send a TX request and that disconnects it" -- then "I clicked
+on the drop down to connect to a new Gateway, the dropdown only list the
+gateway that was just disconnected", and "most of the time on second
+connection upon disconnect, the Radio does not connect even though the
+Gateway button was already clicked. Unresponsive."
+
+He also asked whether there is a timer to wait out, and whether it could be
+shown. There is no timer. What he found was the teardown, half done.
+
+A gateway call narrows RMS's connect script to the one gateway, and the
+dropdown reads its list out of that same script. Putting the script back was
+left to the gateway watcher, which polls every three seconds and then needs a
+read and a write of its own. For those few seconds after a Disconnect the
+station sat in the state the operator least expects: the list narrowed to the
+gateway just hung up on, and gatewayRun still set, so the next call came back
+"a session is already running" -- the "gateway is in use" of the earlier
+report, read in the field as a button that does nothing. The leftover script
+is also why an unresponsive call then ran the wrong one: what went out was
+the line still in the entry, not the gateway just picked.
+
+The drop finishes the job itself now, before it answers: the stream is freed,
+the lock is off, the connect script is back, and the page re-reads the
+gateway list on the way out. The watcher finds nothing left to do. Where no
+run is in hand, the restore file is used instead, so a narrowed script left
+by a watcher that died is put back too.
+
+`tests/dropsession.test.js` covers it end to end. Leave the restore to the
+watcher again and it fails with the field's own three symptoms: a one-gateway
+dropdown, `C 1 DX1FLR-10` still in the entry, and "A session to DX1FLR-10 is
+already running" on the next call.
+
+## v0.9.154 — carries webmail 1.19.0
+
+No change to the modem. The KISS hold-off added in 0.9.151 is still there and
+still right, but it is now the fallback rather than the way out: the webmail
+asks BPQ32 to hang up first, and only breaks the link from underneath it when
+BPQ32 shows no session or will not let go of one.
+
+## webmail v1.19.0 — Disconnect, because the node can hang up after all
+
+Field (DW1IRF-5) on 1.18.4: "I used the drop the link button, then it states
+that the gateway is in use. After a while I noticed it still continues with
+the connection... Then I tried again and it seems like it is still connected
+to a gateway but nothing is happening. Like it is out of sync."
+
+Closing the KISS socket was never going to end a session, and this is why. A
+port that goes away is not a transmission that failed: BPQ32 keeps the AX.25
+session and the stream allocated, waits for the port to come back, and
+carries on where it left off. Twelve seconds of silence is nothing to a link
+layer whose own patience is FRACK x RETRIES. The stream it went on holding is
+the second half of the report -- StartForwarding only dials when the entry's
+Forwarding flag is clear, and that flag is cleared by the circuit
+disconnecting, so "still connected but nothing is happening" is exactly what
+a station looks like afterwards.
+
+I had this wrong twice, and said so twice in these notes. BPQ32's FORWARDING
+page has no stop -- FWDSave takes StartForward and nothing else -- but its
+MAIL STATUS page has a Disconnect, and this proxy has used it since v1.14.2
+to clear a stream left behind by a failed connect. In BBSHTMLConfig.c that
+button is ProcessDisUser -> Disconnect(Stream), and asmstrucs.h has
+`#define Disconnect(stream) SessionControl(stream,2,0)` -- the same call
+BPQ32's own terminal makes to hang up. It is a proper teardown: the far
+station is told, the circuit closes, the Forwarding flag clears and the
+stream is freed, so the next call can dial straight away.
+
+So the button asks BPQ32 to hang up, and only falls back to holding the KISS
+port shut when BPQ32 shows no session at all or will not let go of one. It is
+called **Disconnect** now rather than Drop the link, and the confirmation no
+longer warns that the far station is left guessing, because it is not. The
+reply says which way it went -- a hang-up and a session you can replace at
+once, or a link broken from underneath a node that is still holding it --
+because those mean different things for the next call.
+
+`tests/dropsession.test.js` holds the station to the part that bit: after a
+drop the node must be holding no forwarding stream at all.
+
+## v0.9.153 — carries webmail 1.18.4
+
+No change to the modem. The version moves so a station can tell the bundle
+landed.
+
+## webmail v1.18.4 — the Drop button stops trying to be clever
+
+Field (DW1IRF-5), on 1.18.3, with both versions checked on disk: "upgraded
+to latest but the drop function button did not show up."
+
+Three releases tried to show this button at exactly the right moment and
+the operator has not found it once. The fault is the idea, not the timing.
+It was shown only while the PAGE believed a session was running, and the
+page learns that by polling the node. Between pressing a connect button and
+the node admitting it is busy, after a refresh, on a second phone, or any
+time a poll was missed, there was a session on the radio and no way out of
+it on the screen -- and a session the page has not noticed is exactly when
+an operator reaches for it.
+
+So it is always on the bar now, and always works. Nothing to drop is not an
+error worth hiding a control for: SARA FM holds the port shut either way,
+which is right, because BPQ32 may be between connect attempts and letting it
+straight back in would leave the session running after the operator asked
+for it to stop. The watcher now changes only how it looks -- red while a
+session is running, quiet otherwise -- and the confirmation says that
+dropping with nothing connected costs twelve quiet seconds and no more.
+
+It also moved. At phone width it had been the third item on a fourth row,
+after the status line, the modem link and the session log: present, and
+still not found. It now sits directly under the BBS and Gateway buttons,
+next to the buttons that start what it stops.
+
+## v0.9.152 — carries webmail 1.18.3
+
+No change to the modem. The version moves so a station can tell whether the
+bundle landed, and so the menu does not see an update as a step backwards.
+What is new is the webmail below.
+
+## webmail v1.18.3 — the Drop button works every time, not just once
+
+Field (DW1IRF-5): "I tried the drop function but it only shows up on my
+first message... on my second and third test it did not show up."
+
+Dropping the link hid the button and then, eight seconds later, stopped
+the session watcher. Both outlived the session they belonged to. A new
+call started inside those eight seconds got its button taken away by the
+previous drop's timer -- so the way out of a session was disabled by the
+one before it, and the operator who most needed it, on the second and
+third attempt, is exactly who did not have it.
+
+Dropping now ends that session's watching once, there and then, the same
+way every other end-of-session path does. The next session's watcher
+brings the button back with nothing left over to take it away. The late
+timer only clears the status line, and only if nothing has started since.
+
+`tests/drop.test.js` drives the real page in a real browser through
+drop, reconnect, drop, reconnect -- the fault was in how two timers from
+different sessions overlapped, which reading the function could not show.
+Put the old code back and it fails on "still offered 9s after the drop".
+
+## v0.9.151 — dropping the link now actually ends the session
+
+Field (DW1IRF-5), the first real use of the button: "I connected to the
+4I1JKA-10 gateway, then without finishing the connection I clicked on
+Drop the Link... a few connection exchanges will still continue until it
+finishes the actual connection."
+
+The button worked. What it did was not enough. Closing the KISS socket
+for an instant is invisible to a session: BPQ32 is the side that dials
+in, so it reconnects immediately and its AX.25 link carries on where it
+left off. The node even went on reporting the session as running.
+
+The port is now held shut for twelve seconds after a drop, which is past
+BPQ32's connect retries (2 on a PAREDN station) times its retry timer, so
+the link layer gives up and the session really ends. The modem keeps
+running throughout and BPQ32 is let back in by itself afterwards.
+
+Dropping while nothing is connected holds the port too -- BPQ32 may be
+between attempts, and letting it straight back in would leave the session
+running after the operator asked for it to stop.
+
+The webmail says what happens rather than promising an instant stop:
+frames already queued in the modem still go out. `test_drop_hold.py`
+covers all four cases.
+
+## v0.9.150 — an update that quietly went backwards
+
+Field (DW1IRF-5): "I actually haven't tested v1.18.1 since after I
+updated it still says v1.18.0."
+
+Both copies on the station read 1.18.0: the installed one, and the one in
+the unzipped bundle. A webmail unzipped straight into place had been
+replaced by the older copy that came with the bundle, because the menu
+installs from the folder it is running out of. Nothing said so. The
+operator updated, saw the old number, and had no way to tell whether the
+update had failed or never happened.
+
+`sync_part` now compares versions before it copies, and asks before going
+backwards:
+
+    PAREDN Webmail on this station is NEWER than the one about to be
+    installed.
+
+        installed   1.18.1
+        installing  1.18.0
+
+    Go back to 1.18.0 anyway?
+
+It asks rather than refuses, because going back is sometimes deliberate.
+A normal update is never questioned.
+
+Found while writing the test: it extracted only `sync_part` from the
+menu, so the helpers the new check calls were missing and the guard was
+silently skipped. A test that stubs out the thing that broke is not a
+test of it.
+
+## v0.9.149 — "update this station" now means the whole station
+
+Field (DW1IRF-5), minutes after 0.9.148 shipped: "I updated to version
+0.9.148 but my Webmail still have the old buttons."
+
+Of course it did. The newer-version question asks "Update this station to
+0.9.148 now?" and, on Yes, installed the modem and stopped. The webmail
+sat in the unzipped bundle, unused, and the operator was expected to know
+to go and install it separately.
+
+Half an update is the worst kind, because nothing shows it. The menu's
+version line reads the new number straight afterwards -- it reports the
+modem -- so there is no sign at all that the other half is a release
+behind. The only way to notice is to look at the page and recognise an
+old button.
+
+The handover now installs the webmail too, whenever the bundle carries a
+newer one than the station has, and names both versions as it goes. When
+the bundle's webmail is the same, nothing extra happens and the update
+stays quick.
+
+Checked by removing the new step and watching the test fail with exactly
+the field's symptom: wanted 1.18.0, got 1.17.0.
+
+## v0.9.148 — breaking off a connect that is going nowhere
+
+Field (DW1IRF-5): "is there a way to add a stop or abort connecting
+button... so right away if a user wants to stop a connection they stop it
+and get to run a new connection without waiting."
+
+There is no polite way. BPQ32's forwarding endpoint accepts StartForward
+and nothing else, and the Disconnect in its web code belongs to the
+browser terminal's own session. So the link has to be broken from
+underneath it.
+
+Of the ways to break it, the KISS socket is the gentlest.
+`BpqBridge.drop_client()` closes the connection BPQ32 dials in on:
+BPQ32 fails the session at once and reconnects a moment later, while the
+modem keeps running -- the sound card, the levels and the sync are all
+untouched. Stopping the modem would have lost all three. Injecting an
+AX.25 DISC is not something this modem does, by design.
+
+The operator's own question shaped it: "I am not sure how the Gateway or
+BBS would respond and might take even longer." The far station is told
+nothing -- it sees a link that stopped answering and times out on its own
+schedule -- so the webmail says exactly that before it does it, rather
+than letting the operator discover it. A client station does not retry by
+itself (v0.9.147), so only the far end is left waiting.
+
+New action `drop_link`; the webmail reaches it through the station
+rather than the browser, which cannot cross ports.
+
+## v0.9.147 — a client station no longer dials out on its own
+
+Field (DW1IRF-5): "We need to go all manual on this."
+
+Every station this installer built was given a BBS's forwarding
+behaviour: forward on a timer, and send anything new within half a
+minute. On a gateway that is right. On an operator's own station it is
+not. It calls out while the operator is still writing, and a message the
+CMS refuses is retried again and again through every gateway in the
+script -- which is exactly what the field saw tonight, with the entry
+also set to a 30-second interval.
+
+The setup questions have asked which kind of station this is since
+v0.9.117. Forwarding now follows that answer: a gateway or portable
+station forwards automatically, an operator's own station waits until
+someone presses Connect now.
+
+A manual start still works with forwarding disabled -- LinBPQ's
+StartForwarding says so in G8BPQ's own comment:
+
+    if (ForwardingInfo->Enabled || BBSNumber)  // Menu Command overrides enable
+
+Two tests of mine were wrong before this shipped: both counted
+"Enabled = 0" as a substring, which also matches SMTPGatewayEnabled, so
+a gateway looked misconfigured when it was not.
+
+## v0.9.146 — the saved mixer is not the running mixer
+
+Field (DW1IRF-5), after a hard power-off: the station came back and
+stopped decoding pongs. The operator's own guess was right -- the capture
+level had gone back to what was LAST SAVED, not what he had set.
+
+The check for this only ever asked whether `/var/lib/alsa/asound.state`
+existed. It did, so it passed, while the level inside it was the old one.
+Existing is not the same as current, and the difference is a station that
+looks fine until the power blinks.
+
+The self-test now reads the capture level ALSA will restore and compares
+it with the one in use:
+
+    [!!] the capture level you are running is not the one that was saved
+         -- a power cut brings the saved one back
+         save what you are running now: sudo alsactl store
+
+Both sides are read as ALSA's raw number, the only figure the two sources
+share; comparing amixer's percentage against the state file's raw value
+would have reported every healthy station as broken.
+
+Two faults caught by the tests before this shipped: the first version
+compared those two different units, and the second read the level out of
+"Limits: Capture 0 - 32" instead of the channel line, which would have
+made every station report 0.
+
+## v0.9.145 — "Rejoin Wi-Fi" was fighting the watchdog
+
+Field (DW1IRF-5), the first real use of the field Wi-Fi: "I was able to
+go to Field Wi-Fi then rejoin normal Wifi, but that did not work and I am
+still connected to the hotspot."
+
+It worked exactly as built, which was the problem. Rejoin dropped the
+hotspot and asked the radio to connect. The watcher runs every thirty
+seconds; it woke during the gap, before NetworkManager had joined
+anything, saw no network, and put the hotspot back -- doing precisely its
+job. From the operator's side the menu item simply did nothing.
+
+Rejoin now holds the watcher off BEFORE the radio changes hands, waits up
+to 45 seconds for a real network, and only lets the watcher go once there
+is one. It names the network it joined and the address the station is now
+on, so the operator knows where to reconnect.
+
+If no known network turns up, it says so and leaves the watcher OFF
+rather than flipping back to the hotspot, so an operator who is standing
+somewhere with no Wi-Fi can keep working instead of being bounced.
+
+Found by the test, not the field: the first version of this fix asked
+nmcli two separate questions and could count the hotspot itself as a
+network joined. It asks once now.
+
+## v0.9.144 — a menu that says it is starting
+
+Field (DW1IRF-5, over SSH from cmd.exe): "I typed paredn but nothing is
+happening, just a cursor blinking". The menu was running the whole time
+-- and it was asking whether to install a newer version. The window had
+simply not drawn yet, so there was a question on the screen that could
+not be seen and could only have been answered blind.
+
+Silence is indistinguishable from a hung command, so the natural response
+is to run it again, and now two menus are reading the same keyboard.
+
+One line now prints before anything slow happens:
+
+    PAREDN station menu -- starting...
+
+It is a small thing, but a blank screen is how an operator decides the
+software is broken.
+
+## v0.9.143 — SO_REUSEADDR does not mean the same thing on Windows
+
+Found by the Windows build refusing to build (DW1IRF): two tests failed
+there that pass on Linux, and behind them was a real fault the Linux
+machine cannot see.
+
+The KISS listener set `SO_REUSEADDR`. On Linux that only relaxes the
+TIME_WAIT case, and a second bind to a port in use still fails -- which
+is what v0.9.108's bind-wait relies on. On **Windows** the same option
+lets a second socket bind a port that is ALREADY IN USE and take it. Two
+copies of SARA FM, or one left running, would each believe they held the
+KISS port, and a BPQ32 connecting could land on either. No error is
+raised anywhere; the frames simply go to the wrong one.
+
+Windows' option for "this port is mine" is `SO_EXCLUSIVEADDRUSE`, which
+exists on no other platform. `hold_port_exclusively()` now picks by what
+the platform actually offers.
+
+The test failed for the same reason: it HELD the port with
+`SO_REUSEADDR`, which on Windows invites exactly the theft being tested
+against, so the bind under test succeeded at once, waited 0.0 s, and both
+checks failed. It now holds the port the way the bridge does.
+
+A third check covers the option itself, since that is the only part of
+this visible on a Linux machine.
+
+## v0.9.142 — a menu item that did nothing and said "Finished"
+
+Field (DW1IRF-5), on the Field Wi-Fi set-up item: "it doesn't say
+anything after going through it, as if nothing happened". Nothing did.
+
+`run_visible` takes a HEADING and then the command to run. All four Field
+Wi-Fi items passed the command AS the heading, leaving nothing after the
+shift -- so the menu printed a banner, ran an empty command, got exit 0,
+and reported "Finished." The hotspot was never installed, and the menu
+said it had been.
+
+That is the worst fault of the evening: not a thing that broke, but a
+thing that claimed success while doing nothing, in code shipped an hour
+before. All four fixed, and the test suite now lints every `run_visible`
+and `run_quiet` call in the menu for the same mistake -- checked by
+putting the original bug back and watching it caught.
+
+"Become the Wi-Fi now" also asks first, since it cuts off whoever is
+using SSH over that radio, and says how to get back in.
+
+## v0.9.141 — the versions, on the menu
+
+Checking what a station is running meant quitting the menu and typing two
+commands -- and after an update that is the first thing anyone wants to
+know. The main menu now carries it:
+
+    Station: K6IRF -- installed.
+    modem 0.9.141 | webmail 1.16.3
+
+The modem's version is asked of the RUNNING process, not read off the
+disk, because tonight's whole episode was a disk that said one thing and
+a process doing another. When they disagree the menu says so outright:
+
+    modem 0.9.137 running, 0.9.141 on disk -- restart it
+
+If the modem is not answering, it falls back to the disk rather than
+showing nothing.
+
+## v0.9.140 — "Yes" now means yes
+
+Field (DW1IRF-5): three releases in a row were unzipped, the newer-version
+question was answered Yes, and the station stayed on 0.9.137 every time.
+Nothing was broken -- the question only ever offered to switch to the
+newer MENU, and did exactly that. But an operator reading "Switch to the
+newer menu?" and pressing Yes means "yes, update me", and what they got
+was an identical-looking menu and an unchanged station. The only sign was
+a version number checked by hand afterwards, which is how it survived
+three rounds.
+
+The question now says what it does -- "Update this station to 0.9.140
+now?" -- and Yes hands over and runs the install.
+
+Driven end to end in the tests, with a fake bundle and a fake installer,
+checking the install actually ran, ran from the station's own folder, and
+left the new version there.
+
+## v0.9.139 — a dialog that hid its own reasoning
+
+Field (DW1IRF-5), a screenshot of the new hand-over question:
+
+    Everything this menu installs, it installs from its own folder -- so
+                        <Yes>              <No>
+
+and that was all of it. The message is nine lines; the box was a fixed
+twelve rows, and whiptail spends about six of those on its border, title
+and buttons -- so six lines showed and three did not. The three lost were
+the ones saying what happens if you answer No.
+
+Both boxes now take their height from what is in them, clamped to the
+terminal. A dialog that cuts off its own explanation is worse than no
+dialog: it asks for a decision and hides the reason for it.
+
+## v0.9.138 — one word for the menu
+
+`bash ~/sara-fm/pi/paredn-menu.sh` is a lot to remember, and more to
+retype on a phone over SSH. An operator who cannot find the menu cannot
+fix anything else either, so the installer now puts a `paredn` command on
+the path. Type it from anywhere.
+
+Also: the installer told every run to reboot. On a first install that is
+right -- the audio, serial and GPIO groups only take effect on a new
+login. On an update it is wrong, and a little alarming, because the
+service has just been restarted onto the new files a few lines earlier.
+Telling an operator to reboot a working station for no reason is how one
+goes off the air at a bad moment. An update now says it restarted and
+that no reboot is needed; a first install still asks for one.
+
+## v0.9.137 — a virtual environment cannot be moved
+
+Field (DW1IRF-5), one minute after the 0.9.136 fix went in:
+
+    venv/bin/pip: cannot execute: required file not found
+
+and the installer stopped dead. The relocation added in 0.9.135 copied
+the whole folder, virtual environment included. A venv is not
+relocatable: `bin/pip` is a script whose first line is the ABSOLUTE path
+of the python that built it. The copy works fine until the folder it came
+from is deleted -- so this was a time bomb set by the move and detonated
+by the cleanup that followed it.
+
+Re-running `python3 -m venv` over the top does NOT repair it: ensurepip
+sees a pip already there and leaves the shebang alone. Verified, not
+assumed -- an earlier check of mine called a copied venv safe because it
+tested `bin/python`, which is a symlink and works anywhere. Testing the
+thing that works rather than the thing that breaks is how this got
+through.
+
+Both ends fixed:
+
+- The menu no longer copies `venv`, `node_modules` or `__pycache__` when
+  it moves a part. All three are rebuilt where they belong.
+- `install_pi.sh` checks the environment actually runs, rebuilds it from
+  scratch when it does not, and installs through `python -m pip` rather
+  than the pip script, which has no absolute path in it.
+
+## v0.9.136 — the update that left the old modem running
+
+Field (DW1IRF-5), found by checking rather than trusting: after a clean
+update every check said it had worked — the files on disk were 0.9.135,
+the systemd unit pointed at `~/sara-fm`, the services were active — and
+the modem's own page still said 0.9.134. The running process had been
+started the night before and was never replaced.
+
+`install_pi.sh` enabled the service but never restarted it. On a first
+install that is correct: the user reboots next, for the group
+permissions. On an update it meant the new files sat on disk unused, and
+the process went on running out of the previous folder — which, with the
+relocation fix in 0.9.135, was the folder the operator had just been
+told was safe to delete. Delete it and the station would have died at
+the next restart.
+
+It now restarts the service when it finds one already running, confirms
+it came back, and prints what systemd says if it did not.
+
+`install_linbpq.sh` has the same gap and deliberately keeps it: restarting
+the node drops every connected station and interrupts a forwarding session
+in progress, which is not an installer's decision to make on a live node.
+It now says so, instead of letting the operator assume the new binary is
+in use.
+
+## v0.9.135 — the station can be its own Wi-Fi, and updates stop lying
+
+**Updating from the installed menu did nothing, and said it worked.**
+Everything the menu installs, it installs from the copy it is running out
+of. Unzip a new bundle, then run the menu you are used to --
+`~/sara-fm/pi/paredn-menu.sh`, the installed one -- and "Install or update
+one part" puts the version you already have back over itself. The install
+log scrolls past looking exactly like a successful update.
+
+The menu now looks for an unzipped bundle newer than itself and says so
+before the main menu, offering to hand over:
+
+        this menu   0.9.134   (/home/dw1irf/sara-fm)
+        unzipped    0.9.135   (/home/dw1irf/paredn-station/sara-fm)
+
+Versions compare numerically, not alphabetically -- 0.9.9 is older than
+0.9.135, and a plain string compare gets that backwards.
+
+**And updating one part put it in the wrong place.** A station's parts
+live at `~/sara-fm` and `~/paredn-webmail`, and both services are set up
+to run from wherever their installer was started. The bundle's install.sh
+copies the parts there first; "Install or update one part" did not. So
+updating the modem from a freshly unzipped bundle pointed
+`sara-fm.service` at `~/paredn-station/sara-fm` -- the folder the install
+guide calls disposable -- while `~/sara-fm` stayed on the old version.
+Delete the unzip folder afterwards, as the guide says you may, and the
+station stops. The menu now copies the part to where it lives and
+installs from there, leaving the venv, settings and address book alone.
+
+
+In the field there is no router, and a phone that cannot reach the Pi
+cannot send mail. A station that finds none of its known Wi-Fi networks
+in range now becomes an access point of its own, and phones join that:
+
+    network   PAREDN-<CALLSIGN>
+    address   http://10.42.0.1:3000/     the mail page
+              http://10.42.0.1:8090/     the modem
+              http://10.42.0.1:8080/     the node dashboard
+
+Those addresses are fixed — NetworkManager's shared mode always puts the
+Pi on 10.42.0.1 and runs DHCP there — so they are worth writing on the
+box.
+
+**The design, and why.** A Pi 4 has one Wi-Fi radio, so it is either
+joining a network or being one. While it is being an access point it
+cannot scan, so there is no way to notice the home network is back
+without dropping the access point and throwing every connected phone
+off. In the field that is the wrong trade, so once a station becomes an
+access point it stays one until it is rebooted or the operator chooses
+"Rejoin Wi-Fi" from the menu. A station that would rather check anyway
+can set `HOTSPOT_RECHECK_MIN` and accept the outage.
+
+At home nothing changes: the known network is there, so the fallback
+never fires. Ethernet counts as connected too — a station on a cable has
+no need to take over its radio.
+
+New: `pi/install_hotspot.sh`, `pi/hotspot-watch.sh`, a Field Wi-Fi menu
+item (set up, become the Wi-Fi now, rejoin, turn off), two setup
+questions, a self-test section, and `pi/tests/test-hotspot.sh` — 13
+checks against a stubbed nmcli, since there is no Wi-Fi radio on the
+machine this was written on. What is tested is the decision, not the
+driver: the first run on real hardware is still the real test.
+
+## v0.9.134 — a gateway list that calls a station that does not exist
+
+Field (DW1IRF-5): the RMS entry's connect script ended
+
+    ELSE
+    PAUSE 5
+    C 1 RMS
+
+RMS is the name of the forwarding *entry*, not of a station. There is
+nothing on the air called RMS, so that line is a connect attempt that can
+only fail — and being last in the script, it is the one the cycle ends on.
+
+Two changes:
+
+- The generator now accepts only callsigns with an SSID in `RMS_GATEWAYS`.
+  `RMS`, `CMS`, `TELNET` and a bare callsign with no SSID are dropped, and
+  if that leaves nothing, no RMS entry is written at all rather than one
+  with an empty script.
+- The self-test reads the RMS connect script on an existing station and
+  names any line that calls something which cannot answer, with what to
+  delete.
+
+The setup wizard's own example for Forwarding partners used to end
+`RMS:Check Email`, which reads as an instruction to put RMS in the list.
+That example now shows two BBS callsigns, and the gateway question says
+plainly not to type RMS there.
+
+Note that this helps a *new* station. `apply_configs` deliberately leaves
+an existing `linmail.cfg` alone -- LinBPQ owns that file and rewrites it as
+it runs -- so a station that already has `C 1 RMS` in its script keeps it
+until someone deletes the line in Mail Mgmt > Forwarding. The self-test
+now says so by name.
+
+The RMS *entry itself* is still written, and still needed: without it
+email has no way off the station at all (v0.9.120).
+
+## v0.9.133 — mail to your own callsign went nowhere
+
+DW1IRF-5. A message sent from DW1IRF's Winlink Express to K6IRF came down
+from the CMS perfectly:
+
+    FS Y
+    Uncompressing Message Comp Len 194 Msg Len 288 CRC 655a
+    B2 Msg To: K6IRF
+    Msg 22 Routing Trace To K6IRF Via
+    Routing Trace TO K6IRF Matches BBS K6IRF
+    Message matches this BBS and ForwardToMe not set - not queuing message
+
+It was received, checked and stored as Msg 22 -- and then sat in the message
+base addressed to the BBS rather than to the operator, who never saw it.
+
+On a PAREDN station the BBS name IS the operator's callsign, so every message
+anyone sends to this operator is, to BPQ, a message to the BBS itself. BPQ
+re-addresses those to the sysop only when `SendBBStoSYSOPCall` is set
+(BBSUtilities.c ~11681):
+
+    if (SendBBStoSYSOPCall)
+        if (_stricmp(FullTo, BBSName) == 0)
+            strcpy(Msg->to, SYSOPCall);
+
+We were writing **0**. Not omitting it -- writing zero, deliberately, which
+is worse. Both that and `SendSYStoSYSOPCall` are now 1 (`BBS_MSGS_TO_SYSOP`
+and `SYS_MSGS_TO_SYSOP` to change them), verified by reading the generated
+file back with libconfig itself.
+
+Two things I got wrong on the way, recorded so the next person does not
+repeat them:
+
+- I first blamed our own `F_BBS` flag on the operator record. LinBPQ forces
+  that bit onto the record named after the station at every start (LinBPQ.c
+  ~1688), so it was never ours to cause or to fix. The operator record no
+  longer sets `F_BBS` or a BBS number, but that is tidiness, not a fix, and
+  the comment in the generator now says so.
+- I wrote the explanation into `linmail.cfg` using `;` comments. That file is
+  libconfig, where `;` is a syntax error -- the exact mirror of v0.9.131,
+  where I put a `#` comment into bpq32.cfg, where `;` is the comment
+  character. There is now a test for each.
+
+## v0.9.132 — FBBPORT, so the mail page can watch a session live
+
+PAREDN Webmail 1.16.0 reads BPQ's monitor stream rather than tailing a log
+LinBPQ flushes every thirty seconds. That handshake (BPQTermTCP) is only
+accepted on the **FBB port**: the telnet port's own login discards anything
+sent with the password, so the request is never seen there.
+
+`FBBPORT` was already written as 8011; it is now `NODE_FBB_PORT` so a station
+can move it, with a note in bpq32.cfg saying what depends on it, and the test
+suite fails if it is ever dropped.
+
+## v0.9.131 — the field list, after the first collect worked
+
+Four things asked for by DW1IRF-5 once mail was moving, each checked against
+LinBPQ's source rather than assumed.
+
+**Connect retries 5 -> 2.** A connect request takes about 1.5 s on a SARA FM
+link and FRACK is 12 s, so five tries is a minute of calling a station that is
+not there with the channel busy throughout. `AX25_RETRIES` changes it.
+
+**The forwarding records carry their flags.** 16 was `F_BBS` alone -- enough
+to keep the entry and nothing more. Each partner now gets `F_BBS | F_Expert |
+F_EMAIL | F_Temp_B2_BBS` (69652), and the operator gains `F_Expert` (86036),
+decoded from a generated file the way LinBPQ parses it.
+
+**The CMS password reaches the RMS record.** For the `;PR:` login BPQ tries
+`conn->UserPointer->CMSPass` first, then that record's plain password, and
+only then looks up the connecting callsign (BBSUtilities.c ~8865). A station
+built before this authenticated on the last fallback alone.
+
+**The mail page is told where LinBPQ's logs are** (`LINBPQ_DIR` in the
+webmail config), for PAREDN Webmail 1.15.0's live session log.
+
+One of my own mistakes, caught by the test suite rather than in the field:
+the retry comment was first written with `#`, which is not a comment in
+bpq32.cfg. There is now a check that fails if any `#` appears in a generated
+bpq32.cfg at all.
+
+## v0.9.130 — every station built by this installer refused all incoming mail
+
+DW1IRF-5, from LinBPQ's own BBS log, after the radio, the gateway, the
+forwarding flags and the Winlink account had each been cleared of blame:
+
+    <RMS  ;PM: K6IRF 5NYZVFKO3BOE 196 DW1IRF@winlink.org TEST EMAIL MESSAGE A
+    <RMS  ;PM: K6IRF B9KI3HTPB1G3 794 w1aw@example.com     TEST EMAIL MESSAGE B
+    <RMS  FC EM 5NYZVFKO3BOE 252 196 0
+    ?RMS  Message Rejected by Size Limit
+    <RMS  FC EM B9KI3HTPB1G3 1001 794 0
+    ?RMS  Message Rejected by Size Limit
+    >RMS  FS --
+
+The mail was there, it was offered, and the station said no to both. 252 and
+1001 bytes.
+
+`MaxRXSize` was never written to the generated `linmail.cfg`. LinBPQ reads it
+with `GetIntValue`, which returns **0** for a key that is not in the file, and
+`FBBHeader->Size > MaxRXSize` is then true for every message there has ever
+been. Only `MaxAge` is guarded (`if (MaxAge == 0) MaxAge = 30`); `MaxRXSize`,
+`MaxTXSize`, `BidLifetime`, `UserLifetime` and `LogLifetime` are not.
+
+So this was not DW1IRF-5's fault, or Winlink's: every station this installer
+has ever built silently refused all inbound mail, and outbound worked
+perfectly, which is the worst possible shape for a fault to have.
+
+Now written, with the reasoning in the file itself:
+
+    MaxRXSize    = MAX_MSG_BYTES (default 200000)
+    MaxTXSize    = MAX_MSG_BYTES
+    MaxAge       = 60      BidLifetime = 60
+    UserLifetime = 180     LogLifetime = 30
+
+Verified by parsing the generated file with libconfig itself -- the same
+library LinBPQ uses -- which reads `MaxRXSize = 200000` where it previously
+found nothing, and by loading it into a real LinBPQ 6.0.26.1 with all
+forwarding entries intact.
+
+The lesson is the same one as v0.9.128's: the generator writes a config whose
+defaults are not what a missing key means. Everything LinBPQ reads with a
+zero default now gets written explicitly, and the test suite checks it.
+
+## v0.9.129 — a station that could send mail but never fetch it
+
+DW1IRF-5: "I am not getting email / messages using the Gateway -10 dropdown."
+The SARA FM log showed the opposite of a radio fault -- clean sessions to
+DX1FLR-10 and DV1UK-10 at S/N +20 to +25 dB, a test email handed over intact
+(`B2 message ... 249 bytes in 1 blocks, checksum OK`) and a tidy disconnect.
+Sending worked. Receiving never happened.
+
+The generated RMS forwarding entry said:
+
+    FWDNewImmediately = 1;      <- dial when something is queued
+    RequestReverse    = 0;      <- never dial when nothing is
+    RevFWDInterval    = 0;
+    FWDTimes          = "";
+
+So the station called the gateway only when it had something to send. Mail
+waiting at the CMS stayed there until the operator happened to send
+something -- and a client station's traffic is mostly inbound, which made
+this exactly the wrong way round.
+
+- **The RMS entry now polls**: `RequestReverse = 1`, every `RMS_POLL_MINUTES`
+  (default 30).
+- **The home BBS polls too**, every `BBS_POLL_MINUTES` (default 60), for
+  packet mail. Only the home BBS: calling all six partners on a timer would
+  put a client station on the air several times an hour for mail its home BBS
+  already holds.
+- **Minutes are converted to seconds**, because `RevFWDInterval` is compared
+  against `time(NULL)` (BBSUtilities.c ~9489). A plain `30` there means every
+  thirty seconds, which would sit on the channel; the setting is asked for in
+  minutes so nobody has to know that.
+
+Verified by generating a station's `linmail.cfg` and loading it into a real
+LinBPQ 6.0.26.1: RMS 1800s, home BBS 3600s, other partners 0, and all five
+entries still present after the load -- the same check that caught v0.9.120's
+dropped RMS entry.
+
+## v0.9.128 — the station now measures its own input, instead of being told a number
+
+DW1IRF-5, after a reinstall: transmitted perfectly, DX1FLR heard every ping
+and answered, and nothing decoded for two hours. The receiver reported 218
+candidates turned away as `low_preamble_snr`. Mixer settings all looked
+reasonable. `arecord -V` with the squelch open finally gave the number that
+mattered: **99%** of full scale on hiss alone. The input was clipping, so
+every preamble arrived squared off, and the station looked stone deaf.
+
+AGC off was not the whole answer: `Mic` sat at its maximum (+23 dB), so
+turning AGC off simply moved the gain from one stage to the other. Dropping
+`Mic` to ~30% -- hiss at 10-15%, signals at 25-40% -- fixed it at once.
+
+What made this expensive is that the project had recorded a **number** and
+not a **method**: `docs/RASPBERRY_PI.md` said "`Mic` ... around 70-80% to
+start", which on this interface is deep into clipping, and the self-test
+checked whether AGC was switched on while never looking at what was actually
+arriving. So nothing in the station could say "your input is pinned", and the
+same fault had been diagnosed from first principles once before.
+
+- **The self-test records two seconds and reports the peak**: clipping at 90%
+  or more is a failure, 40% or more a warning, 1% or less a note that says a
+  closed squelch reads this way too. Every message names the command that
+  changes it. It says "the modem is using the card" rather than guessing when
+  the device is busy, and stays silent where `arecord` or `python3` is absent.
+- **The menu's sound-card item** measures after setting AGC and PCM, and says
+  what the number means instead of leaving it to be discovered on the air.
+- **The Pi guide** now teaches measuring with `arecord -V` and gives 30% as a
+  starting point with the warning that interfaces differ, rather than a
+  confident 70-80%.
+
+A check that tells a volunteer to change a working radio, and a document that
+gives a number for a thing that must be measured, are both worse than
+nothing. Both are fixed.
+
+## v0.9.127 — record what the station hears, from the phone
+
+DW1IRF-5, after a reinstall: pongs audible on the radio, 0 frames decoded in
+half an hour, 218 candidates turned away as low_preamble_snr. Level, gain
+and mixer settings all checked and all plausible. The question that would
+settle it -- is a decodable frame actually in the audio? -- had no way to be
+asked, because recording the receive stream has been on the desktop's Logs
+menu since v0.9.47 and a headless Pi has no menu.
+
+The Log tab now has **Record received audio** beside Save report: 60 s of
+what the modem hears, written as a 48 kHz mono WAV next to the logs and
+offered at `/recording` as a download. The note under the button counts the
+seconds down while it records, then turns into the link. Pressing it while
+the modem is stopped says so rather than appearing to work.
+
+The file can be decoded offline, which answers in one step what a week of
+level-twiddling might not: whether the frames are arriving and being
+rejected, or never arriving at all.
+
+## v0.9.126 — the RX meter was blind to real signals
+
+Field (DW1IRF-5): "with actual sound from a Pong the rx level doesn't move
+at all, only when a loud noise like the squelch down does the rx level
+work". Exactly right, and it is the browser's meter, not the radio.
+
+The page polls `/api/state` every 350 ms while the modem runs, and the
+snapshot reported the needle's value **at that instant**. A pong is a burst
+of a few hundred milliseconds, so it usually fell between two polls and the
+bar never moved. Open-squelch hiss is continuous, so it registered every
+time — which is why the meter looked alive for noise and dead for signal.
+The desktop window never showed this: its needle is driven at 15 frames a
+second from the same queue.
+
+The modem now keeps the last `RX_PEAK_HOLD_S` (3 s) of levels as it updates
+the meter, and the snapshot reports the loudest of them alongside the live
+value. The bar follows the peak; the caption reads
+`-14 dBFS peak (-55 now)` when the two differ by 2 dB or more, and plain
+`-14 dBFS now` when they agree. The green band still means in-target, and
+the peak ages out after three seconds rather than latching.
+
+This is what made setting receive levels on a quiet channel impossible: the
+only way to see a number was to open the squelch, which measures hiss rather
+than the signal. Now a single pong leaves a readable peak for three seconds.
+
+## v0.9.125 — a box the volunteer could not get out of
+
+First use of the menu's **Fix the sound card** on DW1IRF-5: the result
+appeared in a whiptail textbox, Enter did nothing however many times it was
+pressed, and the station looked hung. Esc closed it. The work itself had
+already succeeded -- AGC off, PCM 100%, mixer saved -- so the only damage
+was to confidence, which for a volunteer is most of it.
+
+whiptail's textbox does not reliably activate its own OK button on every
+terminal. Its msgbox does. So `ui_text` now measures what it is about to
+show: 16 lines or fewer and no line over 72 characters goes in a msgbox,
+which always closes on Enter, and anything longer stays a scrolling textbox
+with `press Esc to close` in the title bar, where it cannot scroll out of
+sight. The sound-card summary, the services status and most results fit the
+first case; the self-test and the logs are the second.
+
+`PAREDN_PLAIN=1` remains the way out of dialogs altogether, and is worth
+knowing for anyone whose terminal draws them badly.
+
+Not reproducible here -- this sandbox cannot drive whiptail at all, where a
+msgbox, a yesno and a textbox fail identically -- so this rests on what the
+station reported: Enter did nothing, Esc worked.
+
+## v0.9.124 — one apostrophe made a good install report failure
+
+First run of the new menu on DW1IRF-5 stopped at stage one: `SARA FM's
+installer stopped`. It had not. The modem was installed and enabled.
+
+`install_pi.sh` ended its closing message with, inside a heredoc:
+
+    http://${IP:-<this-pi's-address>}:$PORT/
+
+The apostrophe in `this-pi's-address` opens a single quote **inside** the
+braces, and bash cannot find the closing `}`. So it printed
+`bad substitution`, emitted the whole message raw (`${IP:-...}` and `$PORT`
+unexpanded, which is what the volunteer sees), and `cat` exited **1**. That
+was the installer's last command, so the installer exited 1 too.
+
+Nothing noticed for as long as nobody checked: run by hand, the exit code
+went nowhere. The bundle and the menu both check it, so the first thing the
+menu ever did was abandon a successful install.
+
+Fixed by working the address out before the message rather than inside it,
+and the stale closing advice (`install_linbpq.sh YOURCALL`, then a doc) now
+points at the menu.
+
+Two new tests, because either alone would have missed this: no apostrophe
+inside a `${VAR:-default}` in any installer, and `install_pi.sh`'s closing
+message is actually run — it must exit 0 and leave no `${` in what it
+prints. Checked against a deliberately reintroduced copy of the bug to be
+sure the check can fail.
+
+## v0.9.123 — a menu, so a volunteer never has to remember a command
+
+Asked for after the DW1IRF-5 reinstall, on the model of AllStarLink's menu:
+the commands are fine once you know them, and an obstacle before that.
+
+`pi/paredn-menu.sh` is one list with everything a station needs on it:
+
+- **Install everything** — the whole station, start to finish. In a bundle it
+  runs the bundle's own installer; on its own it runs the four parts in the
+  order that matters, asking for the callsign if there is none saved.
+- **Install or update one part** — SARA FM, LinBPQ or the webmail, each
+  marked `(installed)` when it is, for updating a station that already works.
+- **Station settings** — the setup questions.
+- **Check the station over** — the self-test, in a scrollable box.
+- **Fix the sound card** — AGC off, PCM unpadded, mixer saved. It finds the
+  USB card itself and runs the commands rather than printing them at you.
+  Named for what the self-test complains about, since that is what the
+  volunteer is holding when they come looking.
+- **Services and logs** — status, a restart in the right order (modem, five
+  seconds, node, mail), and the last 200 lines of any of the three logs.
+- **Backup and restore** — the small backup, and putting it back.
+- **Where to open the station's pages** — the three addresses with this Pi's
+  own IP filled in.
+
+It uses whiptail, which is already on Raspberry Pi OS, and falls back to a
+numbered list when it is absent; `PAREDN_PLAIN=1` forces the list, for a
+terminal that draws boxes badly or a session being pasted into a report.
+Long jobs run in plain sight with the screen cleared rather than behind a
+progress bar, because when an install stops, what it printed is the only
+thing that explains why. It refuses to run as root, since every part of it
+asks for sudo itself.
+
+The bundle gains `menu.sh` as its front door, and the LinBPQ and webmail
+installers now end by mentioning the menu as the easier way on.
+
+## v0.9.122 — a station that answered every question and still had no callsign
+
+Found on DW1IRF-5's reinstall, at the end of the wizard: the self-test
+reported `no callsign set`, no `linmail.cfg`, and neither `sara-fm` nor
+`linbpq` running, after every question had been answered.
+
+The answers were in `/etc/paredn/station.conf`. Nothing could read them.
+`/etc/paredn` has to be created with sudo, so the file was owned by root at
+mode 0600. `conf_set` writes it fine — it falls back to `sudo cp` — but
+`conf_load` read it with a plain redirect, which failed with
+`Permission denied` on a line nobody sees, and then **returned 0 with an
+empty table**. Every later `conf_get` handed back its default, so the
+callsign the volunteer had just typed read as empty, `apply_configs` said
+"No callsign yet -- nothing to write", and no config was ever generated.
+
+Three changes:
+
+- `conf_init` hands the directory to the station user when it had to make it
+  with sudo, and `conf_protect` now always chowns the file to the real user
+  (`SUDO_USER` when under sudo, otherwise the invoking user) rather than only
+  under sudo. So the file belongs to whoever answers the questions.
+- `conf_load` no longer fails quietly. An unreadable file is first repaired
+  by `conf_protect`; if that is not possible it is read through `sudo cat`,
+  and only if that is unavailable does it print
+  `cannot read ... -- settings will look empty` and return non-zero.
+- The self-test checks readability before it checks the callsign, so this
+  states itself in plain words instead of looking like an unanswered wizard.
+
+Verified by reproducing it: a root-owned 0600 conf read as an ordinary user
+gives `CALLSIGN=[]` on 0.9.121 and `CALLSIGN=[DW1IRF]` with the fix, with the
+file's ownership repaired in passing.
+
+## v0.9.121 — the installer told volunteers to edit a file the wizard writes
+
+First volunteer-style install, run by Lot on his own Pi. `install_linbpq.sh`
+finished by saying "Edit bpq32.cfg -- every CHANGEME", which was true before
+paredn-setup existed and is wrong now: the wizard generates that file, and
+anything typed into it by hand is overwritten the first time setup runs.
+Someone following the installer rather than the guide would have hand-edited
+a config, watched their work vanish, and had no idea why.
+
+It now says what it actually means -- LinBPQ is installed, not configured;
+do not edit it; run the webmail installer and then paredn-setup -- with the
+real paths filled in. The hand-configuration route is still there for anyone
+who wants it, with the warning that a forwarding entry needs a user record of
+the same name or LinBPQ drops it.
+
+## v0.9.120 — the forwarding entries LinBPQ was dropping
+
+Setting up a volunteer's Pi before a wider rollout turned up two faults in
+what `paredn-setup` writes. Both were invisible in the config file and both
+left a station unable to forward mail.
+
+**The RMS entry was never loaded.** A fresh station got a correct `RMS`
+forwarding entry in `linmail.cfg`, and LinBPQ threw it away on startup. Mail
+Mgmt > Forwarding listed the BBS partners and no RMS. The reason: LinBPQ
+keeps a forwarding entry only while a user record of the same name exists and
+is marked as a BBS, and nothing was writing that record. So every station
+built from 0.9.118 or 0.9.119 had an RMS entry on disk that the node did not
+have in memory, and email had no way out by radio until someone noticed and
+added the record by hand. The generator now writes it, with its own BBS
+number — two records sharing a number is the other way an entry vanishes.
+
+**The forwarding partners never reached the node.** `FORWARD_PARTNERS` from
+setup went only to the webmail, as the labels on its Connect now buttons. A
+volunteer answered "DV1UK-4:Packet mail", and the node had no DV1UK entry to
+call. Each partner now gets both halves: a user record marking it a BBS, and
+a forwarding entry whose connect script dials the SSID given, carrying this
+station's area in `ATCalls` so a bulletin to `ALL@PHL` queues to it.
+
+Also: a partner's flags were going to be 262160, which is `F_BBS` plus
+`F_NOBULLS` — and `F_NOBULLS` on a record refuses an `SB` command from that
+station. BBS forwarding sends bulletins with `SB`, so a partner carrying that
+flag could not have forwarded a bulletin to us. It is 16 now, `F_BBS` alone.
+Nothing in the field had it, because partner records were never written.
+
+The self-test now checks what the node will actually keep: every forwarding
+entry is matched against the user records, and one without its record is
+reported by name rather than looking fine on disk. 81 checks in the setup
+suite, up from 62; the offline suite's 962 still pass.
+
+## v0.9.119 — a station that is not a Raspberry Pi
+
+DV1UK asked whether the station would run on a Dell Wyse 3040. It will, and
+the installer now knows how.
+
+The modem and the webmail never cared about the processor — Python and Node
+run anywhere. LinBPQ is the part that does. G8BPQ builds for ARM, 32-bit x86
+and 64-bit x86, and the installer was hardwired to fetch the Pi one, which
+downloads perfectly happily onto a PC and then will not execute.
+
+`install_linbpq.sh` now reads `uname -m` and picks: `pilinbpq` on ARM,
+`linbpq64` on x86_64, `linbpq` on i386. It also **runs what it downloaded**
+(`linbpq -v`) before believing it, because a binary for the wrong machine
+arrives looking like a success.
+
+### Building from source, when there is no binary that runs
+
+Offered as the fallback (`BUILD_FROM_SOURCE=1` to skip the question).
+Verified by building LinBPQ 6.0.26.1 on x86_64, which turned up two things
+G8BPQ's instructions do not mention:
+
+- **`libbacktrace-dev` does not exist** in current Debian or Ubuntu. GCC ships
+  `libbacktrace.a` inside its own directory, so the build is pointed there.
+- **The `nomqtt` target still links `-lbacktrace`**, so that workaround is
+  needed even when building without MQTT. MQTT is dropped regardless: a
+  station has no use for it and it is one less package.
+
+The result is stripped from 5.5 MB to about a quarter of that, the 300 MB
+build tree is deleted, and the script says how to reclaim the ~500 MB of
+build tools — all of which matters on a machine whose 8 GB of storage is
+soldered on.
+
+### Disk and logs, in the self-test
+
+A Pi has a card you can swap. A thin client has eMMC soldered to the board,
+and a station writes logs every minute of every day: filling that disk stops
+the node and wearing it out ends the machine. The self-test now reports free
+space, whether the system log has a size cap at all (it does not, by default,
+and will grow to a tenth of the disk), and how large LinBPQ's own logs have
+become — each with the command to fix it.
+
+Nothing here changes how a Pi installs; `aarch64` takes the same path it
+always did.
+
+## v0.9.118 — the mailbox settings nobody can guess
+
+A station can pass every check in 0.9.117 and still be unable to send a
+single email. The reason is not in `bpq32.cfg` at all: it is in LinBPQ's
+Mail Management pages, where two things have to be right. The operator
+needs a user record — without it there is no login and no way to send — and
+there has to be a forwarding entry whose connect script says how email
+leaves by radio. Neither has a default worth having, and a volunteer looking
+at those pages for the first time has no way to tell which of the forty-odd
+boxes matter.
+
+So `paredn-setup` now asks five more questions (your name, your town, the
+hierarchical route for your area, your home BBS, and the RMS gateways that
+carry your email out) and writes `linmail.cfg` from the answers: the
+operator record with the right flags, and one RMS entry whose script tries
+each gateway in turn five seconds apart —
+
+    C 1 DV1UK-10
+    ELSE
+    PAUSE 5
+    C 1 DX1FLR-10
+
+**Only ever on a fresh install.** LinBPQ owns `linmail.cfg` and rewrites it
+from memory as it runs, so a file written under a running node is lost, and
+regenerating it would destroy whatever the operator had since set by hand.
+If the file exists, setup leaves it alone and says so. On a fresh station it
+stops LinBPQ, writes, and starts it again.
+
+The flag values (86032 for the station's own operator, 262160 for a plain
+BBS partner) are copied from a known-good station rather than reconstructed
+from the bitfield. Guessing at a bitfield nobody has documented is how you
+produce a file that loads cleanly and behaves wrongly.
+
+### `linmail.cfg` holds your Winlink password in clear
+
+It does, and LinBPQ ships it `-rw-rw-r--`, which means every account on the
+machine can read it. That is worth knowing whether or not you use any of
+the above. Setup now chmods both configs to 600, and the self-test fails on
+a mail config that anyone else can read.
+
+Four new checks in `paredn-selftest`, under **Mail settings**: the file's
+permissions, whether the operator has a user record at all, whether the RMS
+entry has a connect script, and whether the H-Route is still a US default
+(a note, not a failure — it is a strong hint the station was set up from
+someone else's file).
+
+### The shell side gets tests too
+
+    bash pi/tests/test-paredn.sh      52 passed, 0 failed
+
+The Python has had `test_offline.py` since the beginning; the setup scripts
+have been verified by hand every release, which is exactly the habit that
+cost a week on the webmail send bug. These cover the answers file (including
+that a config file still cannot run commands, and that `conf_show` never
+prints a password), all three generated `bpq32.cfg` profiles, the full set
+of main-section parameters LinBPQ demands, the generated `linmail.cfg`, that
+`gen_write` refuses an empty write rather than blanking a working config,
+and the four new mail checks in both directions — a good station and a
+deliberately broken one.
+
+## v0.9.117 — paredn-setup: one command, three station profiles
+
+    bash pi/paredn-setup.sh
+
+First run asks the questions; after that the same command opens a menu, so
+changing the radio later does not mean reinstalling anything. The answers
+go in `/etc/paredn/station.conf` and every component config is generated
+from them -- `bpq32.cfg` is no longer edited by hand, and the callsign is
+asked once instead of three times.
+
+**The first question is the only hard one: what is this station for?**
+Most volunteers are not running infrastructure, and should not be asked to
+configure it.
+
+- **Go-kit / client** -- their own mailbox, out to the network's gateways.
+  Advertises nothing: `QUALITY=0`, `HIDENODES=1`, `NODESINTERVAL=0`, no
+  chat server, sysop login from this Pi only. The SSIDs are derived from
+  the one callsign (mailbox `-4`, node `-7`, never advertised), so a
+  volunteer never sees an SSID question at all. Six questions in total.
+- **Portable node** -- the hilltop or temporary digipeater case. Adds the
+  node, the digipeater and chat.
+- **Full gateway** -- BBS `-4`, chat `-12`, RMS `-10`, inbound access for
+  others. What DW1IRF-5 runs today.
+
+The generated `bpq32.cfg` carries all 22 parameters LinBPQ demands and all
+three `***` terminators, so it cannot produce "Conversion failed", and it
+leaves no CHANGEME behind. The previous file is kept as `bpq32.cfg.bak`.
+The Winlink form directories are created as part of applying the config,
+so a new station cannot hit the crash that cost an evening at DW1IRF-5.
+
+Passwords are typed blind, kept 0600, never echoed, and listed as "(set)".
+
+## Also in this build — the answers file and the self-test
+
+Asked for after the first go-kit Pi: a volunteer should be able to set a
+station up the way AllStarLink does it, answering questions rather than
+hand-editing `bpq32.cfg`. This is the foundation, not the whole thing.
+
+**One answers file.** `/etc/paredn/station.conf`, mode 0600 -- callsign,
+SSIDs, locator, audio device, PTT, passwords, forwarding partners. The
+component configs will be generated from it, so the callsign is asked once
+instead of three times and nobody edits `bpq32.cfg` by hand. It is parsed
+line by line, never sourced: a settings file should not be able to run
+commands, and this one is tested against a file that tries to. Passwords
+are never echoed, never logged, and show as "(set)" when the settings are
+listed.
+
+**A self-test.** `bash pi/paredn-selftest.sh` checks the station over and
+says in plain words what is wrong and what to type. Every check is there
+because something went wrong on a real station:
+
+- Auto Gain Control on, or PCM padded by -20 dB -- the two mixer settings
+  that cost an evening at DW1IRF-5, with the exact `amixer` line to fix each.
+- A CM108 present but no udev rule, which is why PTT would not open.
+- Services not running, not enabled at boot, or LinBPQ restarting in a loop.
+- Nothing listening on the KISS, node, webmail or SARA FM ports.
+- The last KISS event being a disconnect, so LinBPQ is not on the modem.
+- The Winlink form directories missing -- the one that crashes LinBPQ.
+- A callsign or password still left as CHANGEME, and the settings file
+  being readable by anyone.
+
+It degrades on a machine where nothing is installed rather than failing,
+and exits 0 unless something really is broken, so it can be run from a
+scheduled check as well as by hand.
+
+## Also in this build — LinBPQ crashes without its Winlink form directories
+
+Found at DW1IRF-5 on 2026-11-12, and worth writing down even though the
+fault is not SARA FM's.
+
+Opening a message carrying a Winlink form attachment killed LinBPQ
+6.0.26.1 outright, and with it the node, the BBS and every mail page until
+systemd restarted it. The webmail reported it variously as "Send failed.
+Status: 200", "Error loading message: HTTP 502" and "site can't be
+reached" -- all of them a node that had just died mid-reply.
+
+The debug log named it:
+
+```
+SIGSEGV
+WebMail.c:3576 -- DisplayWebForm
+WebMail.c:1133 -- ViewWebMailMessage
+HTTPcode.c:4732 -- ProcessHTTPMessage
+```
+
+and, immediately before every crash:
+
+```
+cant open forms dir /home/dw1irf/linbpq/Standard_Templates 2 0
+cant open forms dir /home/dw1irf/linbpq/Local_Templates 2 0
+```
+
+LinBPQ looks for the form the message names, finds no forms directory at
+all, and then dereferences what it did not get. BPQ32 on Windows never
+shows this because it finds the templates Winlink Express installs -- the
+same message opened fine there throughout.
+
+`pi/install_linbpq.sh` now creates `Standard_Templates` and
+`Local_Templates`, and copies the Winlink forms in from PAREDN Webmail's
+`app/Templates` when that is on the machine. With the directories present,
+a standard Winlink Check-In sent, received and opened in both web pages
+without a crash.
+
+The service unit also gained `StartLimitIntervalSec=0`, `Restart=always`
+and a 3-second pre-start wait instead of 15. A crash used to cost minutes
+of silence, because systemd gives up restarting after a run of them; an
+unattended go-kit cannot afford that.
+
+## v0.9.115 — every saved station stays in the list
+
+Field (DW1IRF-5), after v0.9.114: pinged and saved DV1UK, typed DX1PAR,
+pinged and saved -- "when I clicked on dropdown only DX1PAR is available".
+
+Two faults, one behind the other. v0.9.114 fixed the first: pinging a
+station did not add it to the list. This one fixes the second, which was
+introduced in v0.9.111 and hid the fix. A `<datalist>` filters its
+suggestions by what is already in the box, so with DX1PAR typed, the saved
+DV1UK was not missing -- the browser was hiding it.
+
+The target is now a text box with a plain dropdown of saved stations
+beside it. Type any callsign in the box; the dropdown always shows every
+saved station with its location, whatever is typed.
+
+## v0.9.114 — pinging remembers the station, and buttons show the press
+
+Two from the same evening at DW1IRF-5.
+
+**"It does save it, but when I save another callsign the one saved before
+it disappears from the dropdown."** Nothing was overwritten: the station
+was never saved at all. `Save these levels` has always appended properly,
+but *pinging* a station did not add it to the list, and the old dropdown
+prepended whatever the current target was -- so an unsaved station looked
+listed until the next callsign replaced it. Pinging now remembers the
+station, with no levels until Save or Auto-Tune sets them.
+
+**"When we click on any of our button it seems to not work although it
+does."** The only feedback was a one-pixel nudge, invisible on a phone, and
+Ping and Tune take seconds before anything else on the page changes -- so
+the button looked dead exactly when reassurance was wanted. A press now
+scales and brightens the button and fires a ring that expands over half a
+second, and `touch-action: manipulation` removes the phone's 300 ms tap
+delay.
+
+## v0.9.113 — the RX meter says the level now, not only after a decode
+
+Field (DW1IRF-5, new interface and radio): "our RX level actually does not
+say any dB result". The meter's caption reports the level of the last
+*decoded* frame. Nothing was decoding, so there was no number at all --
+and that is exactly the moment the levels are being set.
+
+The reason nothing decoded was a clipped input: every frame arrived at
+`level_dbfs=0.000`, full scale, through a radio volume plus `Mic +14 dB`
+plus SARA FM's own `RX gain +22 dB`. A clipped OFDM waveform still reads a
+healthy S/N -- the signal is strong -- but its carriers no longer land
+where they should, so the log fills with `fec_uncorrectable` and
+`low_header_confidence`. A station in that state cannot decode the one
+thing that would tell it what is wrong.
+
+The page now shows the live input level beside the caption -- "-12 dBFS
+now" -- in red above -3 dBFS and green inside the target window. It is the
+value the needle has always used; it simply was never printed.
+
+## v0.9.112 — the report says which machine it came from
+
+Asked after the first Pi went on the air: "this version is for the Pi only
+correct -- we may have to put an ID in the version". It isn't; one build
+runs on Windows and on a Raspberry Pi, and splitting the version would mean
+two codebases to keep in step for no gain.
+
+What was actually missing is that a station report never said which machine
+it came from, so reading one from a mixed fleet wasted the first question
+every time. The report now carries a line under the version:
+
+```
+System:       Raspberry Pi 4 Model B Rev 1.5 (aarch64), Python 3.11.2
+System:       Windows 10 (AMD64), Python 3.12.1
+```
+
+A Pi names itself in `/proc/device-tree/model`, so the board and revision
+come through rather than a bare "Linux".
+
+## v0.9.111 — the Ping picture on a phone, and any station in the box
+
+Field (first Pi, DW1IRF-5), two things asked for on the same evening.
+
+**Any station can be pinged from the phone page.** The target was a
+dropdown of the saved stations, so a station that wasn't on the list
+couldn't be pinged at all without opening the desktop window -- which a
+Raspberry Pi hasn't got. It is now a text box with the saved stations
+offered as suggestions: type a callsign, or pick one.
+
+**The Ping window's picture is drawn on the phone page.** It existed only
+on the desktop: both towers, the link between them, and the three boxes a
+side -- S/N, Level or Input, and Data. The colours and the figures come
+from `tuning.py`, the same call the desktop window makes, so the two
+pictures cannot disagree about what counts as a good link.
+
+The figures behind it used to be worked out only when the desktop window
+was open, so on a headless station there was nothing to show even after a
+successful ping. They are now worked out first and recorded whether or not
+a window exists, and the timeout path clears them rather than leaving the
+last good numbers on screen under a broken link.
+
+Also in this build, from the same evening's work getting LinBPQ running on
+that Pi:
+
+- `pi/install_linbpq.sh` tries each name a library has gone by. Debian
+  renamed several in the 64-bit `time_t` change, and on Trixie
+  `libasound2:armhf` has no installation candidate at all -- it is
+  `libasound2t64`. The install reported "could not install -- continuing"
+  and carried on, and LinBPQ then restart-looped on a missing
+  `libasound.so.2`.
+- A new final step asks the LinBPQ binary itself which libraries it needs
+  (`objdump -p`, since `ldd` on a 64-bit Pi cannot read the 32-bit armhf
+  binary at all) and stops with the missing list rather than handing over a
+  service that will not start.
+- The starter `bpq32.cfg` carries the whole main section. LinBPQ has no
+  defaults for the routing parameters, so leaving out `OBSINIT`, `MAXNODES`,
+  `IDMSG:` and the rest made it reject the entire file with "Conversion
+  failed" and a list of nineteen names.
+- `linbpq.service` sends output to the journal, so the next missing library
+  or config error appears in `journalctl -u linbpq` instead of only when the
+  binary is run by hand.
+
+## v0.9.110 — the lamps on the phone page keep up
+
+Field (first Pi, DW1IRF-5): "the TX red indicator is slow and is late when
+it TX". The page asked for the state once a second, and a transmission can
+be over before the next ask -- so the lamp lit after the radio had stopped,
+or never lit at all.
+
+- A lamp now reads on if it is on *or* has been on since the page last
+  asked, so no transmission is missed however short it is.
+- The page asks every 350 ms while the modem is running and every 1.2 s when
+  it is stopped, which keeps an idle Raspberry Pi quiet.
+
+Also recorded here, because it took an evening to find and will catch the
+next person: **a CM108 interface on Linux starts with its own mixer
+settings, and they are not SARA FM's.** On DW1IRF-5's new interface:
+
+```
+PCM   46% [-20.00dB]        <- all transmit audio, attenuated tenfold
+Auto Gain Control  [on]     <- the capture gain moving on its own
+```
+
+That pad sits below SARA FM's TX level and below the interface's own
+trimmer, which is why both at maximum still gave weak audio. The AGC is
+worse: it makes the RX level unresponsive to any adjustment, and a frame
+arriving after a silence gets the gain pulled out from under it, which read
+as the receiver going deaf. `amixer -c <card>` shows them; `alsactl store`
+keeps the fix. Both are now in docs/RASPBERRY_PI.md.
+
+915 offline tests.
+
+## v0.9.109 — TX and RX sliders on the phone page
+
+Asked for while tuning the Pi: adjusting a level meant opening Setup,
+typing a number and saving -- and the interface's own trimmer was already
+at maximum with the audio still weak, which is exactly when you want to
+move a level and hear the result.
+
+- The Radio tab has **TX level** and **RX gain** sliders, with the figures
+  beside them, and a button to save them for the station being pinged.
+- They reach the running modem the same way the desktop Ping window's
+  sliders do, through the variables' own traces: the change is immediate
+  and nothing restarts.
+- The sliders follow the station: picking a target, or Auto-Tune finishing,
+  moves them, except while a finger is on one.
+
+907 offline tests.
+
+## v0.9.108 — a settings change no longer kills the KISS port
+
+First full session through the Pi (DW1IRF-5 on 0.9.107 <-> DX1FLR on
+0.9.100, Winlink Express peer-to-peer both ends; 2.7 kB, 5.2 kB and 7.6 kB
+messages, all three intact at both ends). The Pi decoded at 16QAM Wide C and
+logged no dropouts at all.
+
+**Saving a setting from the phone page left the station with no KISS port:**
+
+```
+15:08:19.197  Settings changed: restarting the sound card, PTT and KISS port.
+15:08:19.378  [error] Bridge error: Could not start KISS server on port 8105:
+              [Errno 98] Address already in use
+15:08:19.381  Bridge: Stopped.
+```
+
+The new bridge met the port the old one had just let go of, and then gave
+up. On a desktop that is an error box; on a headless station it means
+nothing can reach the radio until someone restarts the service, and there
+is nobody at the screen to notice.
+
+- The bridge now waits up to 4 s for its port instead of failing on the
+  first try.
+- If it still cannot have it, SARA FM tries once more 5 s later rather than
+  leaving the station deaf.
+
+Two things that session showed and that this release does NOT fix, both
+worth their own work:
+
+**The Pi's transmitted audio is losing its high end.** DX1FLR's per-carrier
+check of frames from the Pi: 17-21 dB on the low carriers, 11-13 dB on the
+high ones -- about 10 dB of tilt. Frames from the Windows station over the
+same path are flat to within a few dB. 16QAM Wide C needs around 19-20 dB
+on every data carrier, so the top of the band is far short of it and the
+FEC has to repair it (DX1FLR reported 65% and 75% of the FEC used). That is
+a transmit audio path question -- which radio socket, deviation, cable --
+not a modem one.
+
+**The speed controller oscillates.** 16QAM Wide C -> QPSK Wide -> 16QAM Wide
+C -> QPSK Wide, four times in five minutes. It goes up on an overall S/N
+report (27 dB) and comes straight back down on heavy FEC, because the
+overall figure is carried by the strong low carriers while the weak high
+ones decide whether the mode actually works. Deciding on the weakest data
+carriers rather than the average is the obvious answer and needs its own
+simulation before it goes anywhere near the air.
+
+898 offline tests.
+
+## v0.9.107 — the KISS settings reach the phone page
+
+Found on the first Pi: "I don't see Allow network KISS clients -- nowhere in
+Pi yet." It was in the desktop window only. On a headless station that is
+not a detail: until LinBPQ is installed there is no KISS client on the
+machine at all, so without this setting the modem cannot be driven from
+anywhere, and the Pi can only ping and tune.
+
+- The web Setup now has **KISS TCP port**, **Allow KISS clients on other
+  computers** and **Allow from**, writing to the same settings the desktop
+  window uses. Saving a change to any of them restarts SARA FM, as it
+  always has.
+- "Allow from" keeps its usual meaning: `private` is this computer,
+  Tailscale, AREDN and the LAN, and anything else has to be listed.
+
+Also: the report header said "Audio buffer: large (Slow PC)" while the
+engine was running at 2048 samples, because it printed the setting rather
+than what the sound card got (v0.9.105 caps it off Windows). It now says
+both -- "large (Slow PC), in use 2048 samples (43 ms)".
+
+895 offline tests.
+
+## v0.9.106 — a station report from the phone
+
+Asked for by DW1IRF on the first Pi: "where can I find the station report? I
+can only see the log lines." Nowhere, was the answer. Save Report was in the
+desktop window's Log menu only, and it writes to the Desktop -- which a
+headless Raspberry Pi does not have, and a dialog afterwards that nobody is
+there to click.
+
+- The Log tab on the web page has a **Save report** button. It writes the
+  report next to the session logs and offers it as a download, so a test
+  report can be collected from a phone with the Pi in another room.
+- The report itself is unchanged: station details, the session summaries,
+  and this run's log without the quiet-channel lines.
+
+886 offline tests.
+
+## v0.9.105 — the Pi was throwing away a quarter of what it heard
+
+Field (v0.9.104, first Raspberry Pi, DW1IRF-5): "sound card input lost" every
+ten seconds, in Slow PC mode, with SARA FM's own threads held up 2 ms and the
+decoder at 12% of one core. `arecord` at the same rate ran for a full minute
+without one overrun, so the Pi and the interface were fine.
+
+**The sound card's period was the fault.** ALSA hands the period straight to
+the USB driver, and a long one simply loses audio. Measured on that Pi, 20
+seconds of capture per row, counting what the callback actually delivered:
+
+| period | | deliveries | audio received | longest gap |
+| --- | --- | --- | --- | --- |
+| 16384 | 341 ms | 44 | **15.0 s of 20** | 1034 ms |
+| 4096 | 85 ms | 215 | 18.3 s | 266 ms |
+| 2048 | 43 ms | 468 | **20.0 s** | 85 ms |
+| 1024 | 21 ms | 917 | 19.6 s | 74 ms |
+
+Slow PC mode asks for 16384. So on the Pi it did the exact opposite of what
+it is for: a quarter of everything heard was never delivered at all.
+
+- Off Windows the period is now capped at 2048 samples, whatever Slow PC
+  mode says. Windows is untouched: the Wyse 3040 gateways keep their 341 ms
+  buffer, which is what they need and what works there.
+- The slack Slow PC mode exists to give has lived in SARA FM's own queues
+  since v0.9.99 -- decoding on its own thread, carrier sense on another --
+  not in the sound card's period, so capping it costs nothing.
+- The log says what it really got: "Audio buffer: 2048 samples (43 ms). A
+  longer one loses audio on a USB sound interface here, so Slow PC mode does
+  not enlarge it."
+
+Worth noting for the gateway fleet: this says nothing about the Wyse boxes.
+Their dropouts are Windows delivering late with SARA FM ready, which is a
+different fault with a different fix.
+
+Also here: an exception while starting now never ends in a message box that
+nobody can click. The test suite found that the hard way -- the offline run
+hung for ten minutes on a dialog in a window with no one at it.
+
+882 offline tests.
+
+## v0.9.104 — taking out v0.9.100's wait: I had misread the log
+
+Field (v0.9.100 both ends, the same DW1IRF <-> DX1FLR-10 test as v0.9.99):
+**980 bps up and 968 bps down, against v0.9.99's 1003 and 1029.** Slower,
+not faster. No retries either way, both messages intact.
+
+**v0.9.100's "a whole window went out as four transmissions" was wrong.**
+Those four log lines are four FRAMES of one key-up. In both versions' logs a
+548-byte 16QAM Wide C payload is followed by the next one 1.70 s later --
+1.52 s of audio plus the 0.2 s gap tone, to the hundredth. Four separate
+key-ups could not be closer than about 2.3 s apart, each paying its own
+600 ms lead-in and tail. The grouping I used to read the v0.9.99 logs
+treated every "TX (BPQ32->air)" line as a transmission, and there is no
+key-up marker in the log to contradict it.
+
+So the wait at the end of a burst had nothing to catch. What it did do was
+sit on the channel for 0.35 s at the end of every window whose last frame
+did not ask for a reply -- about 2 s over the six windows of that upload,
+which is the whole difference between 1003 and 980 bps.
+
+- The wait, its hook and its tests are gone. The burst loop is as it was in
+  v0.9.99.
+- What stays from v0.9.100: the honest wait line ("3.8s of it while another
+  station was still sending", and naming the rule that held the channel
+  instead of a detector that mode never consults), and the noise floor no
+  longer learning from our own transmissions.
+
+The noise-floor fix is visible at DX1FLR in this run: floor -3 dBFS, where
+before it would have learned a much lower figure from the seconds its radio
+was muted for transmit. That is the real idle level of an open-squelch
+receiver at RX gain +30, and it is louder than the frames themselves
+(-7 dBFS). Which says the RX gain at DX1FLR is too high, not that the floor
+is wrong -- and 114 candidates turned away as low_preamble_snr in that run
+is what too much gain looks like from the receiver's side.
+
+877 offline tests.
+
+## v0.9.103 — one late transmission no longer takes the station off the air
+
+Field (v0.9.102, first Raspberry Pi, DW1IRF-5): PTT worked, and then one
+Tune or one Ping worked after each Start -- and nothing afterwards. Every
+later transmission:
+
+```
+TX error: OSError: [Errno -9988] Stream closed
+```
+
+**SARA FM asked PyAudio to raise on a transmit underrun, and PyAudio closes
+the stream when it raises.** From its own source (stream_io.c):
+
+```c
+  if (err != paNoError) {
+    if (err == paOutputUnderflowed) {
+      if (should_throw_exception) goto error;
+    } else goto error;
+  }
+  ...
+error:
+  PyAudioStream_Cleanup(stream);
+```
+
+So the first time the PC was late with the audio -- which on this Pi was the
+first transmission -- SARA FM counted an underrun, carried on as designed,
+and wrote to a stream PyAudio had already destroyed. Windows underruns on
+transmit rarely enough that this sat unnoticed since v0.9.7.
+
+- SARA FM no longer asks for that exception. Holes in the transmitted audio
+  have been measured directly since v0.9.98 (`_note_tx_feed`), which also
+  says how long they were, so nothing is lost by not asking.
+- A transmit stream that dies anyway -- a USB interface that resets, a sound
+  card pulled out -- is now reopened and the write tried once more, the same
+  way a CM108 that drops off USB is reopened (v0.8.9). The station stays on
+  the air instead of needing Stop and Start.
+- The PC-not-keeping-up warning says when that happened: "the sound card's
+  output died and was opened again 2 time(s), cutting short what was being
+  sent".
+
+Still open on the Pi: sound-card INPUT is lost every few seconds even in Slow
+PC mode ("longest gap 1.03s, normal 0.34s", SARA FM's own threads held up
+2 ms). The dongle is on a USB 2 port and not on a hub. Whether the failing
+output stream was disturbing the same USB device is the first thing to check
+now that transmit survives.
+
+887 offline tests.
+
+## v0.9.102 — the Pi keys the radio
+
+Same first-Pi session (DW1IRF, Pi 4, CM108 dongle 0d8c:013c). With 0.9.101's
+udev rules the interface opened, but every key-up failed:
+
+```
+CM108 PTT ON failed after 3 tries: HID write returned -1
+```
+
+**SARA FM sends an 8-byte PTT report; this interface takes 5.** hidapi built
+with the libusb back end -- what `pip install hidapi` gives on Linux -- sends
+the report as a USB control transfer of exactly the length it is given, and
+a CM108 stalls on anything but its own report size. Windows and the hidraw
+back end quietly ignore the extra three bytes, which is why eight has worked
+on every station until now. Direwolf and hamlib send five.
+
+- The report length is now tried 8, then 5, then 4, and the one the
+  interface accepts is remembered for the session. Windows stations keep
+  sending 8 exactly as before, and nothing about the byte layout changes.
+- When it is not 8, the log says so once: "This CM108 interface takes a
+  5-byte PTT report, not the usual 8 (hidapi's libusb back end)."
+- The length is learned on the PTT OFF that `open()` already sends, so the
+  first real key-up goes out at the right length.
+
+**The PC-not-keeping-up advice was written for Windows.** The first Pi in
+the field was told to close its antivirus, quit VARA and set a High
+performance power plan. On anything but Windows it now says what actually
+applies: tick Slow PC mode, and keep the sound interface off a shared USB
+hub.
+
+Still open from this session: the Pi loses sound-card input every few
+seconds with the normal buffer ("longest gap 0.26s, normal 0.09s", SARA FM's
+own threads held up 3 ms). Slow PC mode is the answer for now; whether the
+Pi should simply default to the large buffer is a question for the next run.
+
+882 offline tests.
+
+## v0.9.101 — the Raspberry Pi actually runs
+
+First run of the Pi build on real hardware (DW1IRF, Pi 4, Raspberry Pi OS
+Bookworm Lite 64-bit, CM108 dongle 0d8c:013c). The modem, the web page and
+the sound card all worked first time -- "Running -- 48000 Hz", RX level
+moving, decoder idle. Three things were in the way, and all three were ours.
+
+**1. "Audio error: open failed", with the sound card in perfect health.** It
+was hidapi refusing the CM108, and SARA FM reported every failure in
+`start()` as an audio error. `hidapi` as `pip install hidapi` builds it on
+Linux uses the **libusb** backend, not hidraw: it opens `/dev/bus/usb/...`,
+which is root-only, and not `/dev/hidraw0`, which the installer's udev rule
+had already made group-writable. The giveaway is the path hidapi reports --
+`1-1.4:1.3` rather than `/dev/hidraw0`.
+
+- `pi/install_pi.sh` now writes udev rules for the USB node as well as for
+  hidraw, so a CM108 interface works whichever backend hidapi was built with.
+- `AudioEngine.start()` now says which step failed and with which device:
+  "PTT (CM108): open failed" or "Input sound device 1 (USB PnP Sound Device:
+  Audio (hw:3,0)): ...", and on Linux adds what "open failed" from hidapi
+  nearly always means.
+- `docs/RASPBERRY_PI.md` has the two-line check for which backend is in use.
+
+**2. A sound card chosen on the web page could not be opened again.** The
+page's device list is empty until "Find devices" is pressed, and what was
+saved then was the device's bare name with no number in front. SARA FM reads
+the number off the front of that string -- and a Linux device name has
+colons of its own ("USB PnP Sound Device: Audio (hw:3,0)"), so the number
+cannot be guessed back. Devices are now found by name when the number is
+missing, and the warning says to press "Find devices" first.
+
+**3. ALSA's startup noise.** Every run prints two dozen lines about hdmi,
+surround51, phoneline and jack while PortAudio walks the device list. It is
+harmless and normal on Linux, but it is the first thing a new Pi user sees in
+`journalctl`. Said so in docs/RASPBERRY_PI.md rather than trying to silence
+it.
+
+The Pi still has to be tried on the air; nothing above is about the radio.
+
+869 offline tests.
+
+## v0.9.100 — a whole window under one PTT; the noise floor stops learning from our own transmitter
+
+Field (v0.9.99 both ends; DW1IRF <-> gateway DX1FLR-10, a 10 kB message up
+and an 11 kB one back). Both directions clean: **no retries, no lost frames,
+both messages intact, 1003 bps up and 1029 bps down** (v0.9.98 on this pair's
+best run: 900 bps).
+
+**v0.9.98's and v0.9.99's turnaround work is confirmed.** Measured from the
+other station's last decoded frame to our own transmission: DW1IRF median
+1.28 s (23 turns), DX1FLR 1.60 s (25 turns). In v0.9.97 the same figure was
+3.2 s, every turn.
+
+**The "waited 3.8s for clear channel" lines were not what they looked like**
+-- mine included. The wait is counted from when BPQ32 hands the frame over,
+and BPQ32 hands an acknowledgment over as soon as it has something to
+acknowledge, which is while the other station is still sending the rest of
+its window. So most of those 3.8 s were correct waiting. The line now says
+so: "(2.5s of it while another station was still sending)". It also no
+longer claims "carrier detected by spectrum" in SARA-PP-only mode, where
+neither the spectrum nor the level detector is consulted; it names the rule
+that did hold the channel.
+
+**1. A 7-frame window went out as FOUR transmissions.** BPQ32 hands its
+frames over two at a time: with ACKMODE it waits for SARA FM's "this frame
+is on the air" answer before handing over more, and that answer can only
+come once the frame has been sent. The queue was empty at that moment, so
+SARA FM unkeyed -- and paid another 600 ms lead-in, another tail, another
+carrier-sense check and another jitter wait for each of the next three pairs.
+About 1 s of each extra transmission, roughly a quarter of the time a window
+took.
+
+- At the end of a burst SARA FM now waits up to 0.35 s for the next frame,
+  with the fill tone carrying on (the v0.9.98 machinery), and sends it in the
+  same transmission. BPQ32 is on the same PC, so the next pair arrives within
+  milliseconds of the answer.
+- Only when the frame just sent says BPQ32 is mid-window: an information
+  frame that did not ask the other station to reply. After an acknowledgment,
+  or after a frame with the poll bit, SARA FM unkeys at once as before, so it
+  never sits on the channel when the other station is owed the turn.
+- Offline: 7 frames handed over 50 ms apart now go out under one PTT with
+  the normal 0.2 s gaps, and a window ending in a poll frame still unkeys
+  immediately.
+- This should also stop the one true "DX1FLR-10 unkeyed between two frames
+  of a window" line in this run: DX1FLR really did unkey between the frames
+  of its window, because of this. That line costs the other station a 1.2 s
+  wait for ten minutes (v0.9.88), which is where DW1IRF's 2.2-2.7 s turns in
+  the second run came from.
+
+**2. The noise floor was learning from our own transmitter.** DW1IRF's report:
+noise floor -36 dBFS, while the idle channel read -14. The busy threshold is
+the floor plus 13 dB, so it sat at -23 -- 9 dB BELOW the idle hiss, and the
+channel read busy whenever it was idle. The radio mutes its receiver while it
+transmits, and those seconds were the quietest the floor had ever seen. The
+floor already refuses to learn from a second with a SARA FM signal in it
+(v0.8.0) and from the quieted hiss under a carrier (v0.7.6); it now also
+refuses seconds in which we transmitted, and the 0.6 s after unkeying.
+
+- This is why the level-match rule (v0.9.28) had to be rescued by the signal-
+  shape test in v0.9.98: with a floor 22 dB too low, "the channel is busy"
+  was always true. With the floor right, the carrier hold ends as soon as the
+  channel is quiet again, and the shape test becomes the second line of
+  defence rather than the only one.
+- It is almost certainly also the DX1PAR figure that made v0.9.98's "Gap
+  inside ...'s window" line give a wrong verdict ("idle noise -35" on a
+  radio whose true idle is -70). That verdict was removed in v0.9.99.
+
+Expected effect of (1) and (2) together on this pair: about 2.5 s saved per
+window of about 9.5 s. Not yet measured on the air.
+
+862 offline tests.
+
+## v0.9.99 — the 1.2 s wait no longer comes back by mistake; sound-card callback only takes audio
+
+Field (v0.9.98 on both ends; DW1IRF -> gateway DX1PAR-10, Wyse 3040; the same
+10 kB message twice, first with C modes allowed, then with "No C modes" on
+at DX1PAR):
+
+|                         | C modes allowed       | No C modes   |
+|-------------------------|-----------------------|--------------|
+| DW1IRF sent in          | 16QAM Wide C          | QPSK Wide    |
+| session                 | 1:39, 900 bps         | 1:50, 821 bps|
+| retries (DW1IRF)        | none                  | none         |
+| input lost at DX1PAR    | once                  | none         |
+
+What v0.9.98 was for, confirmed: before its reply to the connect DX1PAR waited
+0.5 s for a clear channel (v0.9.97: 3.2 s, every turn), and no frame
+vanished in either direction. "transmit audio paused" never appeared -- but
+DX1PAR only sent short acknowledgments in this test, so the continuous
+tone has not yet been tried on a long burst from the Wyse.
+
+Three things the two logs show:
+
+**1. "DW1IRF unkeyed between two frames of a window" was wrong, four times
+out of four.** Each one came straight after DX1PAR's *own* acknowledgment.
+BPQ32 ends a window without a poll bit; DX1PAR answers; the next window
+starts within 6 s -- and its first frame was paired with the last frame of
+the window before. The "gap" between them was DX1PAR's own transmission
+(hence "the channel fell to -14 dBFS": its own radio's noise). Each false
+line brought the 1.2 s wait (v0.9.88) back for ten minutes: with C modes,
+DX1PAR answered 2.5-2.9 s after DW1IRF unkeyed; in the second run, where
+DW1IRF's windows ended with a poll, 0.9-1.6 s.
+- A pair of frames with this station's own transmission between them is no
+  longer looked at.
+- This also means the three "DX1PAR-10 unkeyed" lines in DW1IRF's v0.9.97
+  log, which the v0.9.98 notes counted as evidence of holes in DX1PAR's
+  audio, were probably the same mistake. The 0.10-0.17 s late frames in
+  DX1PAR's own log stand; the "unkeyed" lines do not.
+
+**2. The one lost sound-card delivery at DX1PAR came with exactly the
+figures v0.9.97 added:** "longest gap 0.69s (normal 0.34s), slowest
+hand-over 344 ms; threads held up at most 84 ms; longest single decode
+0.77s -> taking the audio from the sound card was slow inside SARA FM". In
+Slow PC mode each delivery is 16 blocks, and level, spectrum and carrier
+sense for all 16 ran inside the sound card's callback, sharing the
+interpreter with a 16QAM Wide C decode. It took a whole delivery period, and
+the next delivery was dropped.
+- The callback now only queues the audio. Level, carrier sense and the
+  hand-over to the decoder run on their own thread; if that falls behind,
+  carrier sense is late ("carrier sense ran up to 0.4s behind the audio" in
+  the warning) but no audio is lost.
+
+**3. The verdict in the new "Gap inside ...'s window" line was not sound.**
+It read "its PC paused the transmit audio" because the gap (-68 dBFS) was
+quieter than "this radio's idle noise -35" -- but DX1PAR's squelch is
+closed and its true idle level is -70; the idle-noise figure was off for
+part of that run (not yet explained; it read -70 again later). The line now
+gives the figures only.
+
+Speed: with C modes the Wyse lost input once and nothing was resent; without
+them DW1IRF could not go above QPSK Wide (16QAM Wide needs 19 dB on the data
+carriers; this path has 14-17). 900 against 821 bps -- for this pair, C
+modes allowed is the faster setting, and with (2) the input loss should go.
+
+847 offline tests.
+
+## v0.9.98 — no 3-second wait before every reply; no holes in a slow PC's transmissions
+
+Field (v0.9.97 on both ends; DW1IRF calling gateway DX1PAR-10, a Wyse 3040;
+10 kB up, several messages down, 5:21, 56 s of it on retry timers, 15 frames
+resent by DX1PAR). Two things in the two logs:
+
+**1. DX1PAR waited 3.2 s before every transmission** (33 times; "channel read
+-13 dBFS vs busy above -43, noise floor -70"). After each DW1IRF
+transmission DX1PAR's radio puts out noise at -13 dBFS; DW1IRF's frames
+arrive at -16. That is exactly inside the 3 dB "still that station's
+carrier" window (v0.9.28, v0.9.31), so the carrier hold (v0.9.27) ran its
+full 3.5 s every turn. The same thing was fixed twice before by narrowing
+the level window; no window is right for every radio.
+
+- The hold now also asks whether what is heard has a SARA FM signal's
+  *shape*. Every OFDM symbol begins with a copy of its own last 128 samples,
+  so the audio matches itself 512 samples later: about +0.2 for every mode,
+  +1.0 for the fill tone (1031.25 Hz is 11 whole cycles in 512 samples), 0
+  for noise. Measured over 0.4 s; 0.6 s of noise-like readings in a row since
+  the last decoded frame or fill tone ends the hold.
+- Simulated (every mode, S/N 10-25 dB, three kinds of radio noise): the
+  reading never falls that low inside a burst, preambles and gaps included,
+  and a frame whose header is lost to a 0.4 s noise hit is still protected
+  (the v0.9.27 case, same test as before). Frames followed by radio noise at
+  the same level: channel clear 0.9 s after the carrier drops (median; 1.3 s
+  nine times in ten) instead of 3.5 s.
+- Stations heard below S/N 10 dB keep the level test alone.
+
+**2. Six of about forty frames from DX1PAR never reached DW1IRF's decoder**
+(no reject logged), and DW1IRF logged "DX1PAR-10 unkeyed between two frames
+of a window" three times although DX1PAR sent each window in one
+transmission. In DX1PAR's log the frames of a 16QAM Wide C burst are
+0.10-0.17 s further apart than their audio is long. Cause, in the code: the
+next frame was prepared *after* its 0.2 s gap tone had been handed to the
+sound card. A normal PC needs ~30 ms for that; the Wyse, with its decoder
+also busy, needed 0.3-0.4 s. So before every frame of a burst the sound card
+ran out of audio for 0.1-0.2 s -- carrier up, nothing on it -- and the frame
+then started on a sound card restarting from empty. Windows reported none of
+it ("transmit audio ran dry" never appeared).
+
+- The lead-in tone and the gap tone now carry on, as one unbroken tone, until
+  the frame is ready (it is prepared on its own thread meanwhile). On a
+  normal PC nothing changes -- 600 ms lead-in, 0.2 s gaps, to the sample. On
+  a slow PC the gap is tone instead of silence, and no longer than the
+  silence was.
+- SARA FM now counts pauses in its own transmit audio instead of relying on
+  Windows: "transmit audio paused 3 time(s) in mid-transmission (longest
+  170 ms)" in the PC-not-keeping-up warning.
+- When a station does unkey inside a window, the log says what the channel
+  fell to: "Gap inside DX1PAR-10's window: the channel fell to -58 dBFS (its
+  frames -17, this radio's idle noise -39) -- quieter than this radio with
+  no signal: its carrier stayed on with no audio on it". On an open-squelch
+  receiver that tells a paused sound card from a dropped carrier.
+
+Not shown by these logs: that the holes are what lost the six frames. Two of
+them were QPSK Wide frames whose spacing in DX1PAR's log was normal. The
+next report from this pair will say: if frames still vanish with no
+"transmit audio paused" at DX1PAR, the cause is elsewhere (RF, PTT, the
+radio), and the new gap line at DW1IRF will say which.
+
+No sound-card input was lost at DX1PAR in this run, so the v0.9.97 dropout
+figures have not been seen yet.
+
+Build fix (same version number): on DW1IRF's PC the build stopped at "a client
+outside the allow-list is refused and logged" with "Tcl_AsyncDelete: async
+handler deleted by the wrong thread". Not a modem fault: Python's automatic
+clean-up ran inside that network test's thread and discarded window objects
+left by an earlier GUI test, which Tk does not survive. The test suite now
+does that clean-up itself, on the main thread only, and the allow-list test
+waits up to 4 s instead of 0.3 s.
+
+845 offline tests.
+
+## v0.9.97 — faster turnarounds; figures for sound-card dropouts
+
+Asked: can SARA FM be made faster and more robust? Measured first, from the
+field logs:
+
+- In a clean 16QAM Wide C transfer a window takes about 6.5 s to send, and
+  about 4.3 s then pass before the next one starts. Since v0.9.88, 1.2 s of
+  that was the wait for "a real end" of the other station's window.
+- Decoding a 16QAM Wide C frame costs no more CPU per second of audio than
+  QPSK Wide (about 4% of one core here for both; the Viterbi decoder is 17%
+  of it). So the Wyse 3040 dropouts during C bursts are not a shortage of
+  decoder CPU, and nothing measured so far says what they are.
+
+Changes:
+
+- Answer as soon as a one-burst window ends. The 1.2 s wait is now only
+  for stations that unkey between the frames of a window (Winlink Express
+  handing over one frame at a time). SARA FM watches each station: carrier
+  held between two frames of a window, twice in a row, and its windows are
+  taken to end when the carrier drops. One unkeyed gap inside a window and
+  the wait is back for that station for 10 minutes. A station not yet seen
+  gets the wait, as in v0.9.88. Expected: about 1 s less per window, about
+  10% on a large transfer between BPQ32 stations (not yet measured on air).
+- The "not keeping up with the audio" warning now says where a dropout came
+  from: the longest gap between sound card deliveries against the normal
+  one, how long SARA FM took to take a delivery, how late a thread that only
+  sleeps woke up, and the longest single decode -- with a one-line reading
+  (slow inside SARA FM / SARA FM's threads stalled / Windows or the driver
+  delivered late).
+- Decoded frames carry the time the sound card delivered them; the engine
+  notes each busy -> clear moment in the same clock.
+
 ## v0.9.96 — cleaner main window; new-version notice
 
 - The main window has no button row any more: Ping and Chat are on the

@@ -50,6 +50,12 @@ SETTINGS = {
     "digi_alias": ("digi_alias_var", "str"),
     "slow_pc_buffer": ("slow_pc_var", "bool"),
     "no_coded_modes": ("no_coded_var", "bool"),
+    # v0.9.107: a headless station has no KISS client of its own until
+    # LinBPQ is installed, so these three decide whether it can be used at
+    # all from another machine. The desktop window has always had them.
+    "kiss_port": ("kiss_port_var", "int"),
+    "remote_kiss": ("remote_kiss_var", "bool"),
+    "kiss_allow": ("kiss_allow_var", "str"),
 }
 
 
@@ -63,6 +69,34 @@ def _meter(g):
         return (None if v is None else round(float(v), 1)), cap
     except Exception:
         return None, ""
+
+
+def _rec_left(app):
+    """Seconds still being recorded, or 0."""
+    e = getattr(app, "engine", None)
+    try:
+        return round(float(e.recording_left_s()), 1) if e is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def _rx_peak(app):
+    """Loudest level of the last few seconds, or None.
+
+    v0.9.126: the page polls every 350 ms at best and sees only the instant
+    it asked about. A received burst is shorter than that gap often enough
+    that the browser's RX meter looked dead on a real signal while a steady
+    open-squelch hiss moved it every time. The app keeps the recent levels;
+    this hands the loudest of them over, so a slow reader still sees the
+    signal. The live value is reported beside it, unchanged.
+    """
+    recent = getattr(app, "_rx_recent", None)
+    if not recent:
+        return None
+    try:
+        return round(max(db for _t, db in list(recent)), 1)
+    except (TypeError, ValueError):
+        return None
 
 
 def _lamp(l):
@@ -239,16 +273,21 @@ class WebUI:
             "tune": self._var("tune_status_var"),
             "tune_short": self._var("sb_tune_var"),
             "snr_big": self._var("snr_big_var"),
-            "lamps": {"tx": _lamp(getattr(a, "tx_lamp", None)), "rx": _lamp(getattr(a, "rx_lamp", None)),
+            "lamps": {"tx": self._lamp_since("tx", _lamp(getattr(a, "tx_lamp", None))),
+                      "rx": self._lamp_since("rx", _lamp(getattr(a, "rx_lamp", None))),
                       "tcp": _lamp(getattr(a, "tcp_lamp", None)),
                       "dcd": dcd_color},
             "meters": {"rx": {"v": rx_v, "cap": rx_cap, "lo": -60, "hi": 0,
+                              "peak": _rx_peak(a),
                               "target": tuning.TARGET_LEVEL_DBFS, "window": tuning.TARGET_WINDOW_DB},
                        "snr": {"v": sn_v, "cap": sn_cap, "lo": 0, "hi": 40},
                        "speed": {"v": sp_v, "cap": sp_cap, "lo": 0, "hi": 3000}},
+            "rec": {"left": _rec_left(a),
+                    "ready": bool(getattr(self, "_recording_path", None))},
             "target": self._var("target_var"),
             "target_levels": self._var("target_prof_var"),
             "targets": targets,
+            "ping": self._ping_snapshot(),
             "settings": settings,
             "options": {
                 "modulation": ["Auto", "BPSK", "QPSK", "QPSK Wide", "16QAM Wide C", "16QAM Wide",
@@ -267,6 +306,70 @@ class WebUI:
             "platform": __import__("sys").platform,
             "mail_port": self.mail_port,
             "t": time.time(),
+        }
+
+    def _ping_snapshot(self) -> dict:
+        """v0.9.111: what the desktop Ping window would be drawing, as data.
+        Everything may be None -- before the first ping there is nothing to
+        show -- and the page draws an idle picture then."""
+        import tuning
+        st = getattr(self.app, "ping_state", None)
+        if not isinstance(st, dict):
+            return {"state": "idle"}
+        def _num(v):
+            try:
+                return None if v is None else round(float(v), 1)
+            except (TypeError, ValueError):
+                return None
+        def _pair(p):
+            if not p:
+                return None
+            try:
+                return [_num(p[0]), _num(p[1])]
+            except (TypeError, IndexError):
+                return None
+        car = st.get("carriers") or [None, None]
+        you, they = _pair(st.get("you")), _pair(st.get("they"))
+        yc = _num(car[0] if len(car) > 0 else None)
+        tc = _num(car[1] if len(car) > 1 else None)
+
+        def _box(label, value, colors):
+            # the colours come from tuning.py, the same call the desktop Ping
+            # window makes, so both pictures agree about what "good" means
+            try:
+                fill, fg = colors
+            except (TypeError, ValueError):
+                fill, fg = "#eeeeee", "#000000"
+            return {"label": label, "value": value, "fill": fill, "fg": fg}
+
+        def _snr(v):
+            return "--" if v is None else f"{v:+.0f} dB"
+
+        def _lvl(v, unit="dBFS"):
+            return "--" if v is None else f"{v:.0f} {unit}"
+
+        boxes = {
+            "you": [_box("S/N", _snr(you[0] if you else None), tuning.snr_colors(you[0] if you else None)),
+                    _box("Level", _lvl(you[1] if you else None), tuning.level_colors(you[1] if you else None)),
+                    _box("Data", _snr(yc if you else None), tuning.carrier_colors(yc if you else None))],
+            "they": [_box("S/N", _snr(they[0] if they else None), tuning.snr_colors(they[0] if they else None)),
+                     _box("Input", _lvl(they[1] if they else None), tuning.raw_input_colors(they[1] if they else None)),
+                     _box("Data", _snr(tc if they else None), tuning.carrier_colors(tc if they else None))],
+        }
+        return {
+            "boxes": boxes,
+            "no_report": bool(you is not None and they is None),
+            "state": str(st.get("state", "idle")),
+            "seq": st.get("seq"),
+            "local": str(st.get("local", "") or ""),
+            "remote": str(st.get("remote", "") or ""),
+            "you": _pair(st.get("you")),
+            "they": _pair(st.get("they")),
+            "carriers": [_num(car[0] if len(car) > 0 else None),
+                         _num(car[1] if len(car) > 1 else None)],
+            "rtt": _num(st.get("rtt")),
+            "advice": [str(x) for x in (st.get("advice") or [])][:6],
+            "t": st.get("t", 0),
         }
 
     def _window_shown(self) -> bool:
@@ -299,6 +402,26 @@ class WebUI:
         return {"convs": convs, "heard": heard}
 
     # ── actions (queued from the web threads, run on the main thread) ─
+    def _lamp_since(self, which: str, on: bool) -> bool:
+        """v0.9.110: on if the lamp is on now OR has been on at any moment
+        since the page last asked. The page asks a few times a second; a
+        transmission can be shorter than that, and watching a TX lamp that
+        lights after the radio has stopped -- or not at all -- is worse than
+        useless when you are tuning. Field (first Pi, DW1IRF-5): "the TX red
+        indicator is slow and is late when it TX"."""
+        seen = getattr(self, "_lamp_seen", None)
+        if seen is None:
+            seen = self._lamp_seen = {}
+        was = seen.pop(which, False)
+        return bool(on or was)
+
+    def note_lamp(self, which: str):
+        """Called by the app the moment a lamp goes on, between polls."""
+        seen = getattr(self, "_lamp_seen", None)
+        if seen is None:
+            seen = self._lamp_seen = {}
+        seen[which] = True
+
     def _do(self, name: str, args: dict):
         a = self.app
         if name == "start":
@@ -307,6 +430,19 @@ class WebUI:
         elif name == "stop":
             if a.engine is not None:
                 a._toggle_connect()
+        elif name == "drop_link":
+            # v0.9.148: break off a connect that is going nowhere, so the
+            # operator can call a different gateway without waiting for a
+            # timeout. BPQ32 has no cancel of its own, so the KISS link is
+            # closed under it; BPQ32 fails the session and dials back in.
+            # The modem keeps running -- the sound card, the levels and the
+            # sync are all untouched.
+            br = getattr(a, "bridge", None)
+            if br is not None and hasattr(br, "drop_client"):
+                if br.drop_client():
+                    a._log("Link to BPQ32 dropped by the operator.")
+                else:
+                    a._log("Nothing to drop: BPQ32 is not connected.")
         elif name == "ping":
             a._send_ping()
         elif name == "tune":
@@ -325,6 +461,20 @@ class WebUI:
                 a._save_settings()
         elif name == "save_target":
             a._save_target()
+        elif name == "levels":
+            # v0.9.109: the TX and RX sliders on the Radio tab. Writing the
+            # variables is enough -- both have traces that apply the levels
+            # to the running modem at once (see App._apply_levels), with no
+            # restart, exactly as the desktop Ping window does.
+            for key, var, lo, hi in (("tx", "tx_level_var", 5, 100),
+                                     ("rx", "rx_gain_db_var", -20, 40)):
+                if key in args:
+                    try:
+                        v = int(round(float(args[key])))
+                    except (TypeError, ValueError):
+                        continue
+                    getattr(a, var).set(str(max(lo, min(hi, v))))
+            a._save_settings()
         elif name == "set":
             self._apply_settings(args.get("settings") or {})
         elif name == "refresh_devices":
@@ -334,6 +484,36 @@ class WebUI:
                 a._refresh_serial_ports()
         elif name == "test_ptt":
             a._test_ptt()
+        elif name == "save_report":
+            # v0.9.106: a station report from the phone. On a Raspberry Pi
+            # there is no Desktop to write it to and no one at the screen to
+            # answer a dialog, so it goes next to the logs and the page
+            # fetches it from /report.
+            try:
+                import sara_pingpong
+                self._report_path = a.write_report(os.path.join(sara_pingpong.app_dir(), "logs"))
+            except Exception as ex:
+                self._report_path = None
+                a._log(f"Could not save the report: {ex}")
+        elif name == "record":
+            # v0.9.127: record the received audio from the phone page. The
+            # desktop has had this on the Logs menu since v0.9.47, but a
+            # headless Pi has no menu -- and a station that decodes nothing
+            # is exactly the one that needs its audio looked at. Field
+            # (DW1IRF-5): pongs audible on the radio, nothing decoded, and
+            # no way to capture what the modem was actually hearing.
+            if a.engine is None or not hasattr(a.engine, "start_recording"):
+                a._log("Record received audio: press Start first.")
+            else:
+                try:
+                    secs = float(args.get("seconds", a.RX_RECORD_S))
+                except (TypeError, ValueError):
+                    secs = a.RX_RECORD_S
+                secs = max(5.0, min(120.0, secs))
+                self._recording_path = None
+                a.engine.start_recording(secs)
+                a._log(f"Recording {secs:.0f} s of received audio -- have the other "
+                       f"station transmit now. The page offers the file when it is done.")
         elif name == "chat_send":
             to, text = str(args.get("to", "")).strip(), str(args.get("text", ""))
             import chat as _chat
@@ -445,6 +625,39 @@ class WebUI:
                     with ui._lock:
                         st = ui._state
                     self._json(st)
+                elif path == "/recording":
+                    # v0.9.127: the WAV written by the "record" action
+                    p = getattr(ui, "_recording_path", None)
+                    if not p or not os.path.isfile(p):
+                        self.send_error(404, "No recording yet -- press Record received audio, "
+                                             "and wait for it to finish")
+                        return
+                    with open(p, "rb") as fh:
+                        body = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Disposition",
+                                     f'attachment; filename="{os.path.basename(p)}"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == "/report":
+                    # v0.9.106: the file written by the "save_report" action
+                    p = getattr(ui, "_report_path", None)
+                    if not p or not os.path.isfile(p):
+                        self.send_error(404, "No report yet -- press Save report first")
+                        return
+                    with open(p, "rb") as fh:
+                        body = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Disposition",
+                                     f'attachment; filename="{os.path.basename(p)}"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif path == "/api/log":
                     since = 0
                     if "since=" in self.path:
@@ -481,9 +694,9 @@ class WebUI:
         return H
 
 
-ACTIONS = {"start", "stop", "ping", "tune", "tune_tx", "tune10", "tx_anyway", "target", "save_target",
-           "set", "refresh_devices", "test_ptt", "chat_send", "chat_net", "chat_read", "dismiss",
-           "show_window", "hide_window", "quit"}
+ACTIONS = {"start", "stop", "drop_link", "ping", "tune", "tune_tx", "tune10", "tx_anyway", "target", "save_target",
+           "set", "levels", "refresh_devices", "test_ptt", "save_report", "record", "chat_send",
+           "chat_net", "chat_read", "dismiss", "show_window", "hide_window", "quit"}
 
 
 PAGE = r"""<!doctype html>
@@ -497,6 +710,10 @@ PAGE = r"""<!doctype html>
 @media (prefers-color-scheme:dark){:root{--bg:#14181b;--panel:#1b2024;--ink:#e4e8e6;--muted:#9aa5ab;
 --rule:#2c3338;--accent:#6aa6e8;--ok:#5cc07e;--warn:#f0a634;--bad:#e5806b;--track:#2a3136;--btn:#252b30}}
 *{box-sizing:border-box}html,body{margin:0}
+.lv{display:flex;align-items:center;gap:10px;margin-top:8px}
+.lv label{min-width:72px;color:var(--muted)}
+.lv input[type=range]{flex:1;accent-color:var(--accent)}
+.lvv{min-width:56px;text-align:right;font-variant-numeric:tabular-nums}
 body{background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;
 padding:12px max(12px,env(safe-area-inset-left)) 80px}
 .wrap{max-width:720px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
@@ -516,7 +733,17 @@ button{font:inherit;font-weight:600;padding:12px 8px;border-radius:8px;border:1p
 background:var(--btn);color:var(--ink);cursor:pointer;min-height:46px}
 button.primary{background:var(--accent);color:#fff;border-color:transparent}
 button.stop{background:var(--bad);color:#fff;border-color:transparent}
-button:active{transform:translateY(1px)}
+/* v0.9.114, field: "when we click on any of our button it seems to not work
+   although it does". A 1px nudge is invisible on a phone, and these actions
+   (Ping, Tune) take seconds to show any result, so the press needs to say
+   so itself. */
+button{touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+transition:transform .06s ease-out,filter .06s ease-out}
+button:active{transform:scale(.96);filter:brightness(1.35)}
+button.hit{animation:hit .55s ease-out}
+@keyframes hit{0%{box-shadow:0 0 0 0 var(--accent);filter:brightness(1.4)}
+100%{box-shadow:0 0 0 14px rgba(127,127,127,0);filter:none}}
+button[disabled]{opacity:.55;cursor:default}
 select,input[type=text],input[type=number]{font:inherit;width:100%;padding:10px;border-radius:8px;
 border:1px solid var(--rule);background:var(--panel);color:var(--ink);min-height:44px}
 label{display:block;font-size:13px;color:var(--muted);margin:8px 0 3px}
@@ -566,10 +793,22 @@ max-height:60vh;overflow:auto}
   <div class="hint" id="modeline"></div>
  </div>
  <div class="card"><div class="tune" id="tune">Tune: not run yet</div></div>
+ <div class="card" id="pingcard">
+  <svg id="pingsvg" viewBox="0 0 320 150" preserveAspectRatio="xMidYMid meet"
+       style="width:100%;height:auto;display:block" aria-label="Ping picture"></svg>
+  <div class="hint" id="pingadvice"></div>
+ </div>
  <div class="card">
   <label for="target">Target station</label>
-  <div class="row"><select id="target"></select></div>
+  <div class="row"><input type="text" id="target" placeholder="Callsign"
+   autocapitalize="characters" autocomplete="off" spellcheck="false"></div>
+  <div class="row"><select id="target-saved"></select></div>
   <div class="hint" id="tlevels"></div>
+  <div class="lv"><label for="s-tx">TX level</label><input type="range" id="s-tx" min="5" max="100" step="1">
+   <span id="v-tx" class="lvv"></span></div>
+  <div class="lv"><label for="s-rx">RX gain</label><input type="range" id="s-rx" min="-20" max="40" step="1">
+   <span id="v-rx" class="lvv"></span></div>
+  <div class="row"><button data-act="save_target">Save these levels for this station</button></div>
  </div>
  <div class="btns">
   <button id="b-start" class="primary">Start</button>
@@ -595,7 +834,13 @@ max-height:60vh;overflow:auto}
  </div>
 </section>
 
-<section id="tab-log" hidden><div class="card"><div class="log" id="log"></div></div></section>
+<section id="tab-log" hidden><div class="card"><div class="row" style="margin-bottom:8px">
+<button class="btn" id="b-report">Save report</button>
+<span class="muted" id="report-note">this run's log and station details, as one file to send</span>
+</div><div class="row" style="margin-bottom:8px">
+<button class="btn" id="b-record">Record received audio</button>
+<span class="muted" id="rec-note">60 s of what this station hears, as a .wav -- for when nothing decodes</span>
+</div><div class="log" id="log"></div></div></section>
 
 <section id="tab-setup" hidden><div class="card" id="setup"></div>
  <div class="btns" style="margin-top:8px"><button id="b-save" class="primary">Save settings</button>
@@ -609,15 +854,93 @@ max-height:60vh;overflow:auto}
 <script>
 const $=id=>document.getElementById(id);let S=null,logSince=0,openPeer=null,setupBuilt=false;
 async function act(action,args){try{await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,args:args||{}})});}catch(e){}setTimeout(poll,300);}
-document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>act(b.dataset.act));
-$('b-start').onclick=()=>act(S&&S.running?'stop':'start');
+// v0.9.114: show the press. Ping and Tune take seconds before anything
+// changes on screen, and without this the button looks dead.
+function flash(b){if(!b)return;b.classList.remove('hit');void b.offsetWidth;
+ b.classList.add('hit');setTimeout(()=>b.classList.remove('hit'),700);}
+document.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>{flash(b);act(b.dataset.act);});
+$('b-start').onclick=e=>{flash(e.currentTarget);act(S&&S.running?'stop':'start');};
+let lvTouch=0;
+function lvSend(){lvTouch=Date.now();act('levels',{tx:$('s-tx').value,rx:$('s-rx').value});}
+function lvShow(){$('v-tx').textContent=$('s-tx').value+'%';$('v-rx').textContent=$('s-rx').value+' dB';}
+['s-tx','s-rx'].forEach(id=>{$(id).oninput=()=>{lvTouch=Date.now();lvShow();};$(id).onchange=lvSend;});
+function lvFromState(st){if(Date.now()-lvTouch<2000)return;
+ const t=st.tx_level_pct,r=st.rx_gain_db;
+ if(t!==undefined&&$('s-tx').value!=t)$('s-tx').value=t;
+ if(r!==undefined&&$('s-rx').value!=r)$('s-rx').value=r;lvShow();}
+// v0.9.127: record what the modem hears, from the phone. A station that
+// decodes nothing is the one whose audio needs looking at, and a headless
+// Pi has no Logs menu to start a recording from.
+$('b-record').onclick=async()=>{const n=$('rec-note');
+ if(!(S&&S.running)){n.textContent='press Start first';return;}
+ n.textContent='recording - have the other station transmit now...';
+ await act('record',{seconds:60});};
+$('b-report').onclick=async()=>{const n=$('report-note');n.textContent='saving...';
+ await act('save_report');setTimeout(()=>{n.innerHTML='<a href="/report" download>download the report</a>'
+ +' - send this file for a test report';},1200);};
 document.querySelectorAll('[role=tab]').forEach(t=>t.onclick=()=>{document.querySelectorAll('[role=tab]').forEach(x=>x.setAttribute('aria-selected',x===t));
  ['radio','chat','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);});
-$('target').onchange=e=>act('target',{call:e.target.value});
+// v0.9.111: the Ping window's picture, drawn as SVG so it works on a phone.
+// The colours and wording come from the state, which gets them from tuning.py
+// -- the same call the desktop window makes -- so the two agree.
+const SVGNS='http://www.w3.org/2000/svg';
+function sv(tag,at,txt){const e=document.createElementNS(SVGNS,tag);
+ for(const k in at)e.setAttribute(k,at[k]);if(txt!=null)e.textContent=txt;return e;}
+function tower(g,x,base,top,facing){const col='#2b5d8a';
+ g.appendChild(sv('line',{x1:x-9,y1:base,x2:x-2,y2:top,stroke:col,'stroke-width':1.6}));
+ g.appendChild(sv('line',{x1:x+9,y1:base,x2:x+2,y2:top,stroke:col,'stroke-width':1.6}));
+ for(let i=1;i<4;i++){const y=base-(base-top)*i/4,hw=9-7*i/4;
+  g.appendChild(sv('line',{x1:x-hw,y1:y,x2:x+hw,y2:y,stroke:col,'stroke-width':.7}));}
+ g.appendChild(sv('line',{x1:x,y1:top,x2:x,y2:top-7,stroke:col,'stroke-width':1.6}));
+ for(let i=1;i<=3;i++)g.appendChild(sv('path',
+  {d:`M ${x+facing*(2+i*3)} ${top-9-i*2} a ${i*3} ${i*3} 0 0 ${facing>0?1:0} 0 ${i*6}`,
+   fill:'none',stroke:col,'stroke-width':1}));}
+function drawPing(p){const svg=$('pingsvg');if(!svg)return;p=p||{state:'idle'};
+ const key=JSON.stringify(p);if(svg.dataset.k===key)return;svg.dataset.k=key;
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ const local=p.local||'(you)',remote=p.remote||'(station)',st=p.state||'idle';
+ tower(svg,42,70,24,+1);tower(svg,278,70,24,-1);
+ svg.appendChild(sv('text',{x:42,y:84,'text-anchor':'middle','font-size':11,
+  'font-weight':'bold',fill:'currentColor'},local));
+ svg.appendChild(sv('text',{x:278,y:84,'text-anchor':'middle','font-size':11,
+  'font-weight':'bold',fill:'currentColor'},remote));
+ const y=44,x0=62,x1=258;
+ if(st==='ok'){svg.appendChild(sv('line',{x1:x0,y1:y,x2:x1,y2:y,stroke:'#1f9d3a','stroke-width':2}));
+  svg.appendChild(sv('text',{x:160,y:y-5,'text-anchor':'middle','font-size':9,fill:'#1f9d3a'},
+   p.rtt!=null?('round trip '+p.rtt.toFixed(1)+' s'):'reply'));}
+ else if(st==='timeout'){svg.appendChild(sv('line',{x1:x0,y1:y,x2:x1,y2:y,stroke:'#d64545',
+   'stroke-width':2,'stroke-dasharray':'6 4'}));
+  svg.appendChild(sv('line',{x1:152,y1:y-8,x2:168,y2:y+8,stroke:'#d64545','stroke-width':2.5}));
+  svg.appendChild(sv('line',{x1:152,y1:y+8,x2:168,y2:y-8,stroke:'#d64545','stroke-width':2.5}));
+  svg.appendChild(sv('text',{x:160,y:y-14,'text-anchor':'middle','font-size':9,fill:'#d64545'},'no reply'));}
+ else if(st==='pinging'){svg.appendChild(sv('line',{x1:x0,y1:y,x2:x1,y2:y,stroke:'#c98a00',
+   'stroke-width':2,'stroke-dasharray':'5 4'}));
+  svg.appendChild(sv('text',{x:160,y:y-5,'text-anchor':'middle','font-size':9,fill:'#c98a00'},
+   'pinging'+(p.seq!=null?(' #'+p.seq):'')+'…'));}
+ else svg.appendChild(sv('line',{x1:x0,y1:y,x2:x1,y2:y,stroke:'#9aa0a6','stroke-width':1,
+   'stroke-dasharray':'4 4'}));
+ const B=p.boxes||{you:[],they:[]};
+ const head=(x,t)=>svg.appendChild(sv('text',{x:x,y:98,'text-anchor':'middle','font-size':9,
+  fill:'currentColor'},t));
+ head(78,'You hear '+remote);head(242,remote+' hears you');
+ const col=(x0b,list)=>{(list||[]).forEach((b,i)=>{const by=104+i*15;
+  svg.appendChild(sv('rect',{x:x0b,y:by,width:148,height:13,rx:2,fill:b.fill}));
+  svg.appendChild(sv('text',{x:x0b+74,y:by+10,'text-anchor':'middle','font-size':9.5,
+   'font-weight':'bold',fill:b.fg},b.label+': '+b.value));});};
+ col(4,B.you);col(168,B.they);
+ if(p.no_report)svg.appendChild(sv('text',{x:242,y:148,'text-anchor':'middle','font-size':7.5,
+  fill:'#666'},'(no report: older SARA-PP)'));
+ $('pingadvice').textContent=(p.advice||[]).join('\n');}
+
+$('target').onchange=e=>act('target',{call:e.target.value.trim().toUpperCase()});
+$('target-saved').onchange=e=>{const c=e.target.value;if(!c)return;
+ $('target').value=c;act('target',{call:c});};
+$('target').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();e.target.blur();}});
 function pct(m){if(m.v==null)return 0;return Math.max(0,Math.min(100,(m.v-m.lo)/(m.hi-m.lo)*100));}
 function lamp(id,on,color){$(id).style.background=on?color:'';}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function render(){const s=S;if(!s)return;
+ if(s.settings)lvFromState(s.settings);
  $('call').textContent=(s.call||'SARA FM');$('ver').textContent=s.version;
  $('conn').textContent=s.running?'running':'stopped';
  if(s.mail_port){const m=$('mail');m.hidden=false;m.href=location.protocol+'//'+location.hostname+':'+s.mail_port+'/';}
@@ -625,13 +948,38 @@ function render(){const s=S;if(!s)return;
  $('l-dcd').style.background=s.lamps.dcd&&s.lamps.dcd!=='#888'&&s.running?s.lamps.dcd:'';
  $('dcdtext').textContent=s.dcd_text?('DCD: '+s.dcd_text):'';
  for(const k of ['rx','snr','speed']){const m=s.meters[k];$('m-'+k).style.width=pct(m)+'%';$('m-'+k+'-c').textContent=m.cap||'';}
+ // v0.9.113: the captions report the last decoded frame, so while nothing
+ // decodes there is no number at all -- which is exactly when the levels are
+ // being set. Show the live input level too.
+ {const r=s.meters.rx,c=$('m-rx-c');
+  // v0.9.126: the bar follows the loudest of the last few seconds, not the
+  // instant this poll landed on. A pong lasts less than the gap between
+  // polls, so the old bar sat still through every real signal and only
+  // moved for continuous open-squelch hiss.
+  const shown=(r.peak!=null)?r.peak:r.v;
+  if(shown!=null)$('m-rx').style.width=pct({v:shown,lo:r.lo,hi:r.hi})+'%';
+  if(shown!=null){
+   const live=shown.toFixed(0)+' dBFS'+((r.peak!=null&&r.v!=null&&r.peak-r.v>=2)?' peak ('+r.v.toFixed(0)+' now)':' now');
+   c.textContent=r.cap?(r.cap+'  ·  '+live):live;
+   c.style.color=(shown>-3)?'#ff6b5e':(Math.abs(shown-r.target)<=r.window/2?'#5fd38d':'');}}
  const r=s.meters.rx,lo=(r.target-r.window/2-r.lo)/(r.hi-r.lo)*100,w=r.window/(r.hi-r.lo)*100;
  $('m-rx-band').style.left=lo+'%';$('m-rx-band').style.width=w+'%';
  $('modeline').textContent=s.mode_line||'';$('tune').textContent=s.tune||'Tune: not run yet';
  $('status').textContent=s.status||'';const bs=$('b-start');bs.textContent=s.running?'Stop':'Start';bs.className=s.running?'stop':'primary';
- const sel=$('target');const calls=s.targets.map(t=>t.call);if(s.target&&!calls.includes(s.target))calls.unshift(s.target);
- const html=calls.map(c=>{const t=s.targets.find(x=>x.call===c);return `<option value="${esc(c)}">${esc(c)}${t&&t.loc?' — '+esc(t.loc):''}</option>`}).join('');
- if(sel.dataset.h!==html){sel.innerHTML=html;sel.dataset.h=html;}if(document.activeElement!==sel)sel.value=s.target;
+ // v0.9.115: a <datalist> filters its suggestions by what is already typed,
+ // so after typing DX1PAR the saved DV1UK was hidden and the list looked
+ // like it had lost it. A plain dropdown always shows every saved station.
+ const sel=$('target'),sv=$('target-saved');
+ const html='<option value="">Saved stations…</option>'+s.targets.map(t=>
+   `<option value="${esc(t.call)}">${esc(t.call)}${t.loc?' — '+esc(t.loc):''}</option>`).join('');
+ if(sv.dataset.h!==html){sv.innerHTML=html;sv.dataset.h=html;}
+ if(document.activeElement!==sv)sv.value=s.targets.some(t=>t.call===s.target)?(s.target||''):'';
+ if(document.activeElement!==sel)sel.value=s.target||'';
+ drawPing(s.ping);
+ if(s.rec){const rn=$('rec-note');
+  if(s.rec.left>0)rn.textContent='recording - '+s.rec.left.toFixed(0)+' s left, have the other station transmit now';
+  else if(s.rec.ready&&!rn.dataset.done){rn.dataset.done='1';
+   rn.innerHTML='<a href="/recording" download>download the recording</a> - send this file for a look at the audio';}}
  $('tlevels').textContent=s.target_levels||'';
  $('notices').innerHTML=s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
  renderChat();if(!setupBuilt)buildSetup(false);
@@ -654,7 +1002,8 @@ const FIELDS=[['callsign','My callsign','text'],['modulation','Modulation','sele
  ['tx_level_pct','TX level (%)','number'],['tx_delay_ms','TX delay (ms)','number'],['input_device','Input device','select'],
  ['output_device','Output device','select'],['ptt','PTT','select'],['ra_board','RA-Board (CM108)','select'],
  ['serial_port','Serial port (RTS / DTR)','text'],['pi_gpio_pin','Pi GPIO pin (BCM)','number'],['dcd_mode','DCD mode','select'],
- ['gateway','This station is a gateway (one set of levels for every caller)','check'],['slow_pc_buffer','Slow PC mode: larger audio buffer, lighter window (buffer takes effect at Start)','check'],['no_coded_modes','No C modes: ask others not to send 16QAM / 64QAM Wide C here','check'],['digipeater','Digipeater on','check'],['digi_alias','Digipeater alias','text']];
+ ['gateway','This station is a gateway (one set of levels for every caller)','check'],['slow_pc_buffer','Slow PC mode: larger audio buffer, lighter window (buffer takes effect at Start)','check'],['no_coded_modes','No C modes: ask others not to send 16QAM / 64QAM Wide C here','check'],['digipeater','Digipeater on','check'],['digi_alias','Digipeater alias','text'],
+ ['kiss_port','KISS TCP port (BPQ32 / Winlink Express)','number'],['remote_kiss','Allow KISS clients on other computers (a saved change restarts SARA FM)','check'],['kiss_allow','Allow from','text']];
 function buildSetup(force){if(!S||(setupBuilt&&!force))return;const st=S.settings,op=S.options;
  $('setup').innerHTML=FIELDS.filter(f=>f[0] in st).map(([k,l,t])=>{const v=st[k];
   if(t==='select'){let o=(op[k]||[]).slice();if(v&&!o.includes(v))o.unshift(v);return `<label for="f-${k}">${l}</label><select id="f-${k}">${o.map(x=>`<option${x===v?' selected':''}>${esc(x)}</option>`).join('')}</select>`;}
@@ -668,6 +1017,12 @@ async function poll(){try{const r=await fetch('/api/state');S=await r.json();ren
 async function pollLog(){try{const r=await fetch('/api/log?since='+logSince);const j=await r.json();if(j.lines.length){const box=$('log');const atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-20;
  box.textContent+=j.lines.map(l=>l[1]+'  '+l[2]).join('\n')+'\n';logSince=j.lines[j.lines.length-1][0];
  if(box.textContent.length>200000)box.textContent=box.textContent.slice(-150000);if(atEnd)box.scrollTop=box.scrollHeight;}}catch(e){}}
-poll();pollLog();setInterval(poll,1000);setInterval(pollLog,2000);
+poll();pollLog();
+// v0.9.110: ask often enough to see a transmission begin. Idle, once a
+// second is plenty and keeps a Raspberry Pi quiet.
+let pollMs=0;
+function schedulePoll(){const want=(S&&S.running)?350:1200;if(want===pollMs)return;pollMs=want;
+ if(window._pt)clearInterval(window._pt);window._pt=setInterval(poll,want);}
+schedulePoll();setInterval(schedulePoll,2000);setInterval(pollLog,2000);
 </script></body></html>
 """

@@ -227,7 +227,7 @@ TAPER_LEN  = int(SAMPLE_RATE * TAPER_MS / 1000)   # ~72 samples, ~11% of one sym
 
 PREAMBLE_REPS = 4
 
-VERSION = "sara-fm-0.9.96"
+VERSION = "sara-fm-0.9.183"
 
 # Fixed, deterministic preamble bit pattern (known to both ends).
 _rng = np.random.RandomState(1337)
@@ -242,6 +242,38 @@ def bits_per_symbol(modulation: int) -> int:
     if is_wide(modulation):
         return len(WIDE_DATA_POS) * BITS_PER_CARRIER[modulation]
     return len(DATA_POS) * BITS_PER_CARRIER[modulation]
+
+
+def air_bps(modulation: int) -> float:
+    """What this mode carries while the carrier is keyed, after inner FEC.
+
+    v0.9.167, field (DW1IRF, 2026-11-27): "Did we indeed get to as fast as
+    5,167 bps? Our speed gauge only tops 3k and I am not sure I even saw it
+    go up to the 3k limit." He was right to ask, and the gauge was right: it
+    shows DELIVERED throughput, while 5,167 was this figure -- the
+    modulation's rate while actually transmitting.
+
+    The two differ by everything that is not payload on the air: the keying
+    lead and tail, the preamble, waiting for acks and for the other station's
+    turn. On his link that is a factor of about 3.7. Both numbers are
+    honest; they answer different questions, and showing only one invited
+    exactly this confusion -- VARA FM displays the equivalent of THIS number
+    during a connection, which is why its figure looks so much larger.
+
+    Not a promise of throughput. It is the ceiling the overhead is spent
+    against.
+    """
+    syms = SAMPLE_RATE / N_SYM                    # OFDM symbols a second
+    raw = bits_per_symbol(modulation) * syms
+    # The coded modes spend part of every symbol on convolutional parity.
+    r = cc_rate(modulation)
+    if r:
+        try:
+            num, den = str(r).split("/")
+            raw *= float(num) / float(den)
+        except (ValueError, ZeroDivisionError):
+            pass
+    return raw
 
 
 def fec_block(modulation: int) -> int | None:
@@ -511,7 +543,8 @@ def crc16(data: bytes) -> int:
 # TX: frame_encode — the ONLY function that builds transmit audio.
 # ─────────────────────────────────────────────────────────────────────────
 
-def frame_encode(payload: bytes, modulation: int = MOD_BPSK) -> np.ndarray:
+def frame_encode(payload: bytes, modulation: int = MOD_BPSK,
+                 scatter: bool = False) -> np.ndarray:
     """
     payload -> float32 audio burst: [preamble x4][header][data symbols...]
     A CRC-16 is appended to the payload before packing. No silence, no
@@ -551,7 +584,12 @@ def frame_encode(payload: bytes, modulation: int = MOD_BPSK) -> np.ndarray:
     if modulation in CODED:
         import fec_cc
         coded = fec_cc.encode(_bytes_to_bits(data), cc_rate(modulation))
-        d_bits = _payload_bits(syms_per_frame, [int(b) for b in fec_cc.interleave(coded, syms_per_frame)])
+        # v0.9.175: `scatter` breaks the block interleaver's periodicity, so a
+        # single damaged carrier no longer de-interleaves into long bursts.
+        # Same bits, same symbols, same length on the air -- only the order
+        # differs, and the receiver tries both. See fec_cc.scatter.
+        order = fec_cc.scatter(coded) if scatter else fec_cc.interleave(coded, syms_per_frame)
+        d_bits = _payload_bits(syms_per_frame, [int(b) for b in order])
     else:
         d_bits = _payload_bits(syms_per_frame, _bytes_to_bits(data))
     data_syms = [WIDE_TRAINING_SYMBOL_BY_MODE[modulation]] if wide else []
@@ -580,7 +618,7 @@ def frame_encode(payload: bytes, modulation: int = MOD_BPSK) -> np.ndarray:
 
 class DecodedFrame:
     __slots__ = ("payload", "quality", "modulation", "drift_deg", "fec_corrected",
-                 "snr_db", "level_dbfs", "carrier_stats")
+                 "snr_db", "level_dbfs", "carrier_stats", "rx_time", "clock_ppm_est")
 
     def __init__(self, payload: bytes, quality: float, modulation: int = MOD_BPSK,
                  drift_deg: float = 0.0, fec_corrected: int = 0,
@@ -593,6 +631,17 @@ class DecodedFrame:
         #   as seen by the receiver (i.e. after any RX gain).
         self.snr_db = snr_db
         self.level_dbfs = level_dbfs
+        # v0.9.97: when the sound card delivered the end of this frame (set
+        # by the audio engine; None in offline decoding)
+        self.rx_time = None
+        # v0.9.163: this transmitter's sound-card offset in ppm, as the
+        # preamble showed it on THIS frame (OFDMReceiver.preamble_ppm). One
+        # frame's figure is only good to about +-100 ppm, which is why the
+        # live correction will not act on anything under CLOCK_FIX_MIN_PPM.
+        # Averaged over a session with one station it is far tighter, and
+        # that average is what decides whether longer transmissions are safe
+        # with that station -- see clock_stats.py and MAX_BATCH_BYTES.
+        self.clock_ppm_est = None
         # v0.8.1 per-carrier diagnostic (see OFDMReceiver._carrier_stats):
         # (freqs_hz, bit_errors, bits, evm_sum, evm_n) per data carrier, or None
         self.carrier_stats = None
@@ -855,6 +904,14 @@ class OFDMReceiver:
 
     def __init__(self):
         self.buf: np.ndarray = np.array([], dtype=np.float32)
+        # v0.9.175: which bit ordering decoded last. Only a hint -- both are
+        # always tried -- so it can never make a frame undecodable.
+        self._scatter_first = False
+        # v0.9.177: how many coded frames arrived in each ordering, so the
+        # station report can say whether scatter is in use at all rather than
+        # leaving it to be inferred.
+        self.rx_scattered = 0
+        self.rx_block = 0
         nyq = SAMPLE_RATE / 2
         hi = min(CARRIER_BINS[-1] * SAMPLE_RATE / N_FFT + 300, SAMPLE_RATE / 2 - 100)
         self.sos = butter(4, [50 / nyq, hi / nyq], btype='band', output='sos')
@@ -1735,7 +1792,27 @@ class OFDMReceiver:
         drift_deg = float(np.degrees(np.angle(np.mean(ratio))))
 
         if modulation in CODED:
-            data_bytes = self._soft_decode(all_vals, modulation, n_data_bits, syms_per_frame, n_coded_bits)
+            # v0.9.175: two possible bit orderings (see fec_cc.scatter). The
+            # frame is bit-for-bit the same size either way, so rather than
+            # negotiate, decode and keep whichever passes RS+CRC. The last
+            # ordering that worked is tried first, so in steady traffic this
+            # costs one Viterbi pass exactly as before.
+            first = self._scatter_first
+            data_bytes = None
+            for use_scatter in (first, not first):
+                cand = self._soft_decode(all_vals, modulation, n_data_bits,
+                                         syms_per_frame, n_coded_bits,
+                                         scatter=use_scatter)
+                if self._verifies(cand, modulation):
+                    data_bytes = cand
+                    self._scatter_first = use_scatter
+                    if use_scatter:
+                        self.rx_scattered += 1
+                    else:
+                        self.rx_block += 1
+                    break
+                if data_bytes is None:
+                    data_bytes = cand        # keep the first for the reject path
         else:
             data_bytes = _bits_to_bytes(all_bits[:n_data_bits])
         # Trim a little PAST total_end, not exactly at it: _find_preamble's
@@ -1795,9 +1872,18 @@ class OFDMReceiver:
         frame = DecodedFrame(payload=payload, quality=quality, modulation=modulation,
                              drift_deg=drift_deg, fec_corrected=fec_corrected,
                              snr_db=snr_db, level_dbfs=level_dbfs)
+        # v0.9.163: carry the clock estimate out on frames that DECODED. It
+        # was already measured for every candidate, but only kept on the ones
+        # that failed (_cand_info), so the good frames -- the ones whose
+        # estimates are trustworthy -- threw it away.
+        try:
+            frame.clock_ppm_est = float((self._cand_info or {}).get("clock_ppm_est"))
+        except (TypeError, ValueError):
+            frame.clock_ppm_est = None
         try:
             frame.carrier_stats = self._carrier_stats(payload, rx_crc, modulation, all_bits,
-                                                      all_vals, n_data_bits)
+                                                      all_vals, n_data_bits,
+                                                      scatter=self._scatter_first)
         except Exception:
             frame.carrier_stats = None    # diagnostics must never cost a frame
         return frame
@@ -1987,7 +2073,8 @@ class OFDMReceiver:
         return out
 
     @staticmethod
-    def _carrier_stats(payload, rx_crc, modulation, rx_bits, rx_vals, n_data_bits):
+    def _carrier_stats(payload, rx_crc, modulation, rx_bits, rx_vals, n_data_bits,
+                       scatter=False):
         """After a frame decodes (FEC + CRC good), the exact transmitted bits
         are known: re-encoding the corrected data reproduces them. Compare
         with what each data carrier delivered: per-carrier bit errors (before
@@ -2004,7 +2091,13 @@ class OFDMReceiver:
             import fec_cc
             cb = fec_cc.encode(_bytes_to_bits(tx), cc_rate(modulation))
             n_data_bits = len(cb)
-            exp_bits = _payload_bits(bps, [int(b) for b in fec_cc.interleave(cb, bps)])
+            # v0.9.175: must reproduce the ordering the frame was SENT with.
+            # Re-encoding a scattered frame with the block ordering compares
+            # every carrier against the wrong bits, which reads as ~50% errors
+            # on all of them -- a coin flip -- and collapses the reported
+            # carrier S/N even though the frame decoded perfectly.
+            order = fec_cc.scatter(cb) if scatter else fec_cc.interleave(cb, bps)
+            exp_bits = _payload_bits(bps, [int(b) for b in order])
         else:
             exp_bits = _payload_bits(bps, _bytes_to_bits(tx))
         wide = is_wide(modulation)
@@ -2100,7 +2193,25 @@ class OFDMReceiver:
         return self._identify_training(sym, (MOD_QAM16_WIDE, MOD_QAM64_WIDE)) == MOD_QAM64_WIDE
 
     @staticmethod
-    def _soft_decode(all_vals, modulation, n_data_bits, syms_per_frame, n_coded_bits) -> bytes:
+    def _verifies(data_bytes, modulation) -> bool:
+        """Would this survive RS correction and match its CRC?
+
+        The same two checks the frame goes through moments later, used here
+        only to tell the two bit orderings apart. Cheap next to a Viterbi
+        pass, and it is the frame's real acceptance test, so an ordering
+        that passes it is the ordering that was sent.
+        """
+        try:
+            db, _ = fec.decode(data_bytes, fec_block(modulation))
+            if len(db) < 2:
+                return False
+            return crc16(db[:-2]) == struct.unpack('>H', db[-2:])[0]
+        except Exception:
+            return False
+
+    @staticmethod
+    def _soft_decode(all_vals, modulation, n_data_bits, syms_per_frame, n_coded_bits,
+                     nv_floor=None, scatter=False) -> bytes:
         """v0.9.24: coded modes -- per-carrier noise from decision-directed
         error vectors, max-log bit LLRs, de-interleave, soft Viterbi."""
         import fec_cc
@@ -2118,7 +2229,8 @@ class OFDMReceiver:
             llr = fec_cc.llr_qam64(flat, nv_full)
         else:
             llr = fec_cc.llr_qpsk(flat, nv_full)
-        llr = fec_cc.deinterleave(llr[:n_coded_bits], syms_per_frame)
+        llr = (fec_cc.unscatter(llr[:n_coded_bits]) if scatter
+               else fec_cc.deinterleave(llr[:n_coded_bits], syms_per_frame))
         bits = fec_cc.decode(llr, n_data_bits, cc_rate(modulation))
         return _bits_to_bytes([int(b) for b in bits])
 

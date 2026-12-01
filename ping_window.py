@@ -72,7 +72,18 @@ class PingWindow(tk.Toplevel):
                 self.remove_btn = ttk.Button(row, text="Remove", width=8, command=on_remove)
                 self.remove_btn.pack(side="left", padx=(4, 0))
             if prof_var is not None:
-                ttk.Label(row, textvariable=prof_var, foreground="#555").pack(side="left", padx=(12, 0))
+                # v0.9.168: the app recolours this red when the sliders hold
+                # levels that have not been saved -- see _mark_levels_unsaved.
+                # Field (DW1IRF, 2026-11-27): tuned to TX 28%, never pressed
+                # Save, and the station answered every caller at the saved
+                # 12% for the rest of the evening. Twelve dB, silently.
+                self.prof_label = ttk.Label(row, textvariable=prof_var, foreground="#555")
+                self.prof_label.pack(side="left", padx=(12, 0))
+                try:        # hand it to the app so it can colour it
+                    master.__dict__["target_prof_label"] = self.prof_label
+                    master.__dict__["_prof_fg_normal"] = "#555"
+                except Exception:
+                    pass
 
         self.canvas = tk.Canvas(self, width=self.W, height=self.H, bg="white", highlightthickness=0)
         self.canvas.pack(padx=10, pady=8)

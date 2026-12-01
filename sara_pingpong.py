@@ -54,6 +54,9 @@ import throughput
 import tuning
 import ping_window
 import log_bundle
+import caller_levels
+import channel_share
+import clock_stats
 import link_adapt
 import b2check
 import session_stats
@@ -239,6 +242,11 @@ class App(tk.Tk):
         self.autotune = None           # Auto-Tune state (v0.7.0), None when idle
         self._last_session_activity = 0.0   # last BPQ32 data in either direction (v0.7.3)
         self.ping_win = None                # graphical ping window (v0.7.3)
+        # v0.9.111: the same picture as plain data, so the web page can draw
+        # it on a phone, where there is no window to open at all.
+        self.ping_state = {"state": "idle", "seq": None, "local": "", "remote": "",
+                           "you": None, "they": None, "carriers": [None, None],
+                           "rtt": None, "advice": [], "t": 0.0}
         # v0.8.8: every log line also goes to a file in logs/ -- v0.9.2: named
         # sara_pp_<CALL>_YYYY-MM-DD_HHMMSS.log (see log_bundle.SessionLog)
         self.session_log = log_bundle.SessionLog(
@@ -251,6 +259,19 @@ class App(tk.Tk):
         self.stale = link_adapt.StaleFrames()          # v0.9.61
         self._start_freeze_watch()                     # v0.9.67
         self.relay_watch = link_adapt.RelayWatch()     # v0.9.61
+        # v0.9.163: per-station sound-card offset, averaged over the
+        # session. Measures only -- see clock_stats.py for why the live
+        # correction cannot act on one frame's figure, and why longer
+        # transmissions wait on this evidence.
+        self.clock_stats = clock_stats.ClockStats()
+        self.channel_share = channel_share.ChannelShare()
+        self._last_peer_rx_s = None
+        self._carrier_total = {}       # v0.9.165: per-carrier health for the whole run
+        # v0.9.171: what every station that calls here sounds like, before
+        # this station's own RX gain. A gateway's gain governs every caller
+        # and is set today from one ping against one partner; this is the
+        # evidence for judging it against the stations that really call.
+        self.caller_levels = caller_levels.CallerLevels()
         self.via_map = link_adapt.ViaMap()             # v0.9.71
         self.b2watch = b2check.B2Watch()               # v0.9.71
         self.direct_fb = link_adapt.DirectFallback()   # v0.9.72
@@ -419,6 +440,15 @@ class App(tk.Tk):
         ttk.Label(row, text="  ask other stations not to send 16QAM / 64QAM Wide C here -- only if Slow PC "
                   "mode is on and 'sound card input lost' still appears", foreground="#555").pack(side="left")
 
+        row = ttk.Frame(link)
+        row.pack(fill="x", padx=4, pady=(0, 3))
+        self.scatter_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text="Scatter bit order", variable=self.scatter_var,
+                        command=self._on_scatter_change).pack(side="left")
+        ttk.Label(row, text="  experimental: spreads each carrier's bits across the codeword so one "
+                  "damaged carrier cannot become a burst. Both stations must have it on.",
+                  foreground="#555").pack(side="left")
+
         # v0.9.37: SARA FM's own digipeater
         digi = ttk.LabelFrame(sw, text="Digipeater")
         digi.pack(fill="x", **pad)
@@ -516,6 +546,11 @@ class App(tk.Tk):
             row=2, column=2, sticky="w", padx=8)
         self.rx_gain_db_var.trace_add("write", lambda *a: self._apply_levels())
         self.tx_level_var.trace_add("write", lambda *a: self._apply_levels())
+        # v0.9.168: and say at once when the sliders have moved away from
+        # what is saved -- the levels that are SAVED are the ones this
+        # station answers callers with.
+        self.rx_gain_db_var.trace_add("write", self._mark_levels_unsaved)
+        self.tx_level_var.trace_add("write", self._mark_levels_unsaved)
 
         # RX level bar (v0.7.0) -- here for setting levels while watching it
         meter_frame = ttk.LabelFrame(dw, text="RX level now")
@@ -703,6 +738,8 @@ class App(tk.Tk):
         lg.add_command(label="Save Logs (zip of everything)", command=self._save_logs)
         lg.add_command(label="Open log folder", command=self._open_log_folder)
         lg.add_command(label="Record received audio (60 s)", command=self._start_rx_recording)   # v0.9.47
+        lg.add_command(label="Record received audio (4 min -- a whole connection)",
+                       command=self._start_rx_recording_long)                                    # v0.9.179
         lg.add_separator()
         lg.add_checkbutton(label="Verbose RX diagnostics", command=self._toggle_verbose_menu,
                            variable=tk.BooleanVar(value=False))
@@ -1005,6 +1042,56 @@ class App(tk.Tk):
         t = self._find_target(call)
         return t[1] if t else None
 
+    def _on_scatter_change(self):
+        """Turn the scatter bit ordering on or off for this station.
+
+        It governs both directions at once: with it off we stop advertising
+        the capability, so nobody scatters towards us either, and the station
+        behaves exactly as v0.9.174 did on the air. The receiver still accepts
+        both orderings regardless, so turning it off mid-session can never
+        make an arriving frame undecodable.
+        """
+        try:
+            on = bool(self.scatter_var.get())
+        except Exception:
+            on = False
+        link_adapt.SCATTER_ENABLED = on
+        # Called during settings restore too, before the log pane exists, so
+        # the log is also the signal that the UI is up and there is something
+        # worth saving back. self.__dict__ rather than getattr(): on a Tk
+        # subclass getattr() falls through to Tk and recurses (v0.9.168).
+        log = self.__dict__.get("log")
+        if callable(log):
+            self._save_settings()
+            note = ("frames to stations that also have it on will use it" if on
+                    else "on-air format is identical to v0.9.174")
+            log("Scatter bit order: " + ("ON" if on else "off") + " (" + note + ")")
+
+    def _scatter_summary(self) -> str:
+        """Whether the scatter ordering (v0.9.175) is actually being used.
+
+        Field (DW1IRF, 2026-11-29): after v0.9.176 restored sane throughput it
+        was impossible to tell from a report whether scatter was engaging at
+        all, so there was no way to judge whether it was helping. Coded frames
+        only -- uncoded modes have no interleaver to reorder.
+        """
+        eng = getattr(self, "engine", None)
+        rx = getattr(eng, "receiver", None) if eng else None
+        txs = int(getattr(eng, "tx_scattered", 0) or 0)
+        txb = int(getattr(eng, "tx_block", 0) or 0)
+        rxs = int(getattr(rx, "rx_scattered", 0) or 0)
+        rxb = int(getattr(rx, "rx_block", 0) or 0)
+        if not (txs or txb or rxs or rxb):
+            return "no coded frames yet"
+        out = (f"sent {txs} scattered / {txb} block, "
+               f"received {rxs} scattered / {rxb} block")
+        if txs and not txb:
+            out += "  -- in use both ways" if rxs else "  -- we scatter; they do not"
+        elif txb and not txs:
+            out += ("  -- they scatter, we do not (no capability seen from them yet)"
+                    if rxs else "  -- not in use; the far station has not advertised it")
+        return out
+
     def _is_gateway(self) -> bool:
         v = getattr(self, "gateway_var", None)
         try:
@@ -1033,11 +1120,90 @@ class App(tk.Tk):
         t = self._find_target(self.target_var.get())
         if t is not None:
             self.target_loc_var.set(t[1])
-        pv = getattr(self, "target_prof_var", None)
+        pv = self.__dict__.get("target_prof_var")
         if pv is not None:
             p = t[2] if t is not None and len(t) > 2 else None
-            pv.set(f"Saved levels: RX {int(p['rx_gain_db']):+d} dB, TX {int(p['tx_level_pct'])}%"
-                   f"  ({p.get('saved', '')})" if p else "No saved levels for this station yet")
+            pv.set(self._saved_levels_text(p))
+        self._mark_levels_unsaved()
+
+    def _saved_levels_text(self, p) -> str:
+        if not p:
+            return "No saved levels for this station yet"
+        return (f"Saved levels: RX {int(p['rx_gain_db']):+d} dB, "
+                f"TX {int(p['tx_level_pct'])}%  ({p.get('saved', '')})")
+
+    def _unsaved_levels(self):
+        """What is on the sliders that is NOT what is saved (v0.9.168).
+
+        Field (DW1IRF, 2026-11-27): he ran Auto-Tune to DV1UK, dialled in TX
+        28% / RX 24 dB, and did not press Save. The header still read
+        "Saved levels: RX +27 dB, TX 12%", so when DV1UK pinged BACK his
+        station answered at the saved 12% -- and DV1UK saw him at S/N +12
+        with data carriers in the red, against S/N +24 and green from the
+        other direction minutes earlier. Twelve dB, on the same link, in the
+        same evening, because of one unpressed button.
+
+        A gateway auto-saves and announces APPROVED in bold. Everyone else
+        gets a grey hint that reads like boilerplate. That asymmetry is how a
+        station ends up running yesterday's levels all day without knowing,
+        and the levels it runs are the ones every caller hears.
+
+        Returns (rx_saved, tx_saved) of whichever differ, or None.
+        """
+        t = self._find_target(self.target_var.get())
+        p = t[2] if (t is not None and len(t) > 2) else None
+        if not p:
+            return None
+        now = self._current_profile()
+        rx = int(p.get("rx_gain_db", 0)) if int(p.get("rx_gain_db", 0)) != now["rx_gain_db"] else None
+        tx = int(p.get("tx_level_pct", 0)) if int(p.get("tx_level_pct", 0)) != now["tx_level_pct"] else None
+        return None if rx is None and tx is None else (rx, tx)
+
+    def _mark_levels_unsaved(self, *_a):
+        try:
+            self._mark_levels_unsaved_inner()
+        except Exception:
+            pass      # a warning label must never break the window
+
+    def _mark_levels_unsaved_inner(self):
+        """Say plainly, where the saved levels are shown, that they are not
+        the ones on the sliders -- and therefore not the ones the station
+        will transmit with (v0.9.168)."""
+        # v0.9.168: read these out of __dict__, never with getattr. On a Tk
+        # subclass a missing attribute goes through Tk's own __getattr__,
+        # which delegates to self.tk and recurses until the stack ends -- and
+        # these traces fire while the window is still being built.
+        d = self.__dict__
+        pv = d.get("target_prof_var")
+        lab = d.get("target_prof_label")
+        if pv is None or d.get("target_var") is None:
+            return
+        t = self._find_target(self.target_var.get())
+        p = t[2] if (t is not None and len(t) > 2) else None
+        diff = self._unsaved_levels()
+        base = self._saved_levels_text(p)
+        if not diff:
+            pv.set(base)
+            if lab is not None:
+                try:
+                    lab.configure(foreground=self._prof_fg_normal)
+                except Exception:
+                    pass
+            return
+        rx, tx = diff
+        now = self._current_profile()
+        bits = []
+        if rx is not None:
+            bits.append(f"RX {now['rx_gain_db']:+d} dB")
+        if tx is not None:
+            bits.append(f"TX {now['tx_level_pct']}%")
+        pv.set(f"{base}  --  NOT SAVED: the sliders say {', '.join(bits)}. "
+               f"Press Save, or this station keeps transmitting at the saved levels.")
+        if lab is not None:
+            try:
+                lab.configure(foreground="#c0392b")
+            except Exception:
+                pass
 
     def _current_profile(self) -> dict:
         try:
@@ -1049,6 +1215,27 @@ class App(tk.Tk):
         except ValueError:
             tx = int(audio_io.DEFAULT_TX_LEVEL * 100)
         return {"rx_gain_db": rx, "tx_level_pct": tx, "saved": time.strftime("%Y-%m-%d")}
+
+    def _remember_target(self, call: str) -> bool:
+        """v0.9.114, field (DW1IRF-5): a station you pinged was never added to
+        the list -- the old dropdown only faked it in while it was the current
+        target, so it looked saved and then vanished when the next callsign
+        was entered. Pinging a station now remembers it, with no levels until
+        Save or Auto-Tune sets them."""
+        call = (call or "").split("  --  ", 1)[0].split("   [", 1)[0].strip().upper()
+        if not call or call == "*" or call == proto.BROADCAST:
+            return False
+        if self._find_target(call) is not None:
+            return False
+        self.targets.append([call, "", None])
+        self.targets.sort(key=lambda x: x[0])
+        try:
+            self._refresh_target_list()
+            self._save_settings()
+            self._log(f"Target list: added {call} (pinged for the first time)")
+        except Exception:
+            pass
+        return True
 
     def _store_profile(self, call: str, why: str = "Auto-Tune"):
         """Remember the current RX gain / TX level for this station."""
@@ -1067,6 +1254,8 @@ class App(tk.Tk):
         self._save_settings()
         self._log(f"Levels saved for {call} ({why}): RX gain {t[2]['rx_gain_db']:+d} dB, "
                   f"TX level {t[2]['tx_level_pct']}%")
+        # v0.9.168: saved now, so clear the unsaved warning at once.
+        self._mark_levels_unsaved()
 
     def _apply_profile(self, call: str, prof: dict, why: str):
         rx, tx = int(prof.get("rx_gain_db", 0)), int(prof.get("tx_level_pct", 40))
@@ -1204,6 +1393,32 @@ class App(tk.Tk):
         bg, fg = self.TUNE_COLORS.get(state, self.TUNE_COLORS["idle"])
         self.tune_status_var.set(text)
         lbl.configure(bg=bg, fg=fg)
+
+    @staticmethod
+    def _device_index(entry: str, want_input: bool):
+        """v0.9.101: the sound card's number, from "1: USB PnP Sound Device:
+        Audio (hw:3,0)" -- or, when the number is missing, by name.
+
+        Field (v0.9.100, first Pi, DW1IRF): the web page's device list is
+        empty until 'Find devices' is pressed, and the name saved without a
+        number could then never be opened again. A Linux device name has
+        colons of its own, so the number cannot simply be guessed back."""
+        entry = (entry or "").strip()
+        if not entry:
+            return None
+        head = entry.split(":")[0].strip()
+        if head.isdigit():
+            return int(head)
+        name = entry.split(":", 1)[1].strip() if ":" in entry and not head.isdigit() else entry
+        try:
+            devices = list_devices()
+        except Exception:
+            return None
+        for want in (entry, name):
+            for i, dev_name, ic, oc, rate in devices:
+                if dev_name == want and (ic > 0 if want_input else oc > 0):
+                    return i
+        return None
 
     def _refresh_devices(self):
         try:
@@ -1410,6 +1625,8 @@ class App(tk.Tk):
         try:
             import ptt as _ptt
             ev = _ptt.take_slow_hid()
+            for note in _ptt.take_ptt_notes():       # v0.9.102
+                self._log(note)
         except Exception:
             return
         if not ev:
@@ -1455,6 +1672,10 @@ class App(tk.Tk):
         except Exception:
             dcpu = None
         stall, self._gui_stall_max = getattr(self, "_gui_stall_max", 0.0), 0.0
+        try:
+            drop = self.engine.take_dropout_stats()        # v0.9.97
+        except Exception:
+            drop = None
         take = getattr(self.engine, "take_audio_health", None)
         if take is None:
             return
@@ -1471,8 +1692,23 @@ class App(tk.Tk):
             dropped = self.engine.take_backlog_dropped()
         except Exception:
             dropped = 0.0
-        if overruns or underruns or dropped or backlog >= self.AUDIO_BACKLOG_WARN_S:
+        try:                                     # v0.9.98: SARA FM's own count
+            dry_n, dry_max = self.engine.take_tx_dry()
+        except Exception:
+            dry_n, dry_max = 0, 0.0
+        try:                                     # v0.9.103
+            reopens = self.engine.take_tx_reopens()
+        except Exception:
+            reopens = 0
+        if (overruns or underruns or dropped or dry_n or reopens
+                or backlog >= self.AUDIO_BACKLOG_WARN_S):
             parts = []
+            if reopens:
+                parts.append(f"the sound card's output died and was opened again {reopens} time(s), "
+                             f"cutting short what was being sent")
+            if dry_n:
+                parts.append(f"transmit audio paused {dry_n} time(s) in mid-transmission (longest "
+                             f"{dry_max * 1000:.0f} ms) -- holes in what was sent")
             if dropped:
                 parts.append(f"decoding fell over {audio_io.RX_BACKLOG_DROP_S:.0f}s behind, "
                              f"so {dropped:.1f}s of received audio was skipped to catch up")
@@ -1491,6 +1727,8 @@ class App(tk.Tk):
                 diag.append(f"SARA FM used {100 * cpu_used / span:.0f}% of one CPU core")
             if stall:
                 diag.append(f"longest window freeze {stall:.1f}s")
+            if drop:
+                diag.append(App._dropout_text(drop))
             hint = App._health_hint(busy, cpu_used, stall, span, dcpu)
             if overruns and getattr(self, "engine", None) is not None and \
                     getattr(self.engine, "rx_buffer_frames", audio_io.RX_BUFFER_FRAMES) < audio_io.RX_BUFFER_FRAMES_LARGE:
@@ -1501,6 +1739,26 @@ class App(tk.Tk):
                          "arrive, also tick 'No C modes' (Settings > SARA Setup > Link).")
             self._log("WARNING: this PC is not keeping up with the audio (" + ", ".join(parts)
                       + " in the last 10 s). Frames can be lost. [" + "; ".join(diag) + "] " + hint)
+
+    @staticmethod
+    def _dropout_text(d: dict) -> str:
+        """v0.9.97: the figures that tell WHERE a dropout came from."""
+        per = d.get("callback_period", 0.0)
+        gap, cbt, th, dec = (d.get("callback_gap", 0.0), d.get("callback_time", 0.0),
+                             d.get("thread_stall", 0.0), d.get("decode_time", 0.0))
+        txt = (f"sound card deliveries: longest gap {gap:.2f}s (normal {per:.2f}s), slowest hand-over "
+               f"{cbt * 1000:.0f} ms; SARA FM's threads held up at most {th * 1000:.0f} ms; "
+               f"longest single decode {dec:.2f}s")
+        lag = d.get("level_lag", 0.0)
+        if lag > 0.25:
+            txt += f"; carrier sense ran up to {lag:.2f}s behind the audio"
+        if cbt > 0.5 * per:
+            txt += " -> taking the audio from the sound card was slow inside SARA FM"
+        elif th > 0.5 * per:
+            txt += " -> SARA FM's own threads were stalled"
+        elif gap > 1.5 * per:
+            txt += " -> Windows or the sound driver delivered late (SARA FM was ready)"
+        return txt
 
     def _on_clock_fix(self, total_ppm: float):
         """Decode thread: the receiver is now undoing a sound-card clock offset."""
@@ -1525,17 +1783,28 @@ class App(tk.Tk):
             pass
 
     RX_RECORD_S = 60.0
+    # v0.9.179: long enough for a whole Winlink session by another modem.
+    # Field (DW1IRF, 2026-11-30): a VARA FM connection carrying 15 kB runs
+    # 92-100 seconds door to door, so 60 s cannot capture one, and the point
+    # of recording is to see a complete connection -- its ladder climb, its
+    # transmission lengths and its turnarounds -- not a fragment.
+    RX_RECORD_LONG_S = 240.0
 
-    def _start_rx_recording(self):
+    def _start_rx_recording_long(self):
+        self._start_rx_recording(self.RX_RECORD_LONG_S)
+
+    def _start_rx_recording(self, seconds=None):
         """v0.9.47: save a WAV of what the sound card receives, so a link that
         works in VARA FM but not here can be analysed exactly (clock, level,
         distortion, filtering) instead of guessed at."""
         if self.engine is None or not hasattr(self.engine, "start_recording"):
             messagebox.showinfo("Record received audio", "Press Start first.")
             return
-        self.engine.start_recording(self.RX_RECORD_S)
-        self._log(f"Recording {self.RX_RECORD_S:.0f} s of received audio -- ask the other station to "
-                  f"PING you (or send a Test tone) now. The file goes to the log folder.")
+        secs = float(seconds or self.RX_RECORD_S)
+        self.engine.start_recording(secs)
+        self._log(f"Recording {secs:.0f} s of received audio ({secs * 2 * ofdm.SAMPLE_RATE / 1e6:.0f} MB) "
+                  f"-- start the connection now. Raw sound-card audio, before RX gain. "
+                  f"The file goes to the log folder.")
 
     def _check_rx_recording(self):
         e = self.engine
@@ -1557,6 +1826,14 @@ class App(tk.Tk):
                 w.setframerate(ofdm.SAMPLE_RATE)
                 w.writeframes((np.clip(data, -1, 1) * 32767).astype(np.int16).tobytes())
             self._log(f"Received audio saved: {path}  ({len(data) / ofdm.SAMPLE_RATE:.0f} s) -- send it to the sysop.")
+            # v0.9.127: tell the web page where it is, so a headless station
+            # can hand the file over without anyone reaching the Pi's disk.
+            web = getattr(self, "web", None)
+            if web is not None:
+                try:
+                    web._recording_path = path
+                except Exception:
+                    pass
         except OSError as ex:
             self._log(f"Could not save the recording: {ex}")
 
@@ -1717,6 +1994,16 @@ class App(tk.Tk):
             return ("The decoder itself is busy. If frames were arriving in 16QAM/64QAM 'C' modes, "
                     "untick 'Auto may use 64QAM' or use QPSK Wide; if nothing was on the air, "
                     "please send this report to the sysop.")
+        # v0.9.102: a Raspberry Pi has no antivirus, no VARA and no Windows
+        # power plan -- the first Pi in the field was told to close all three.
+        if not sys.platform.startswith("win"):
+            if cpu_used / span < 0.5:
+                return ("SARA FM wasn't busy -- the sound card's audio arrived late. On a "
+                        "Raspberry Pi this is usually the USB audio interface needing more "
+                        "slack: tick 'Slow PC mode' (Setup). A powered hub, or the interface "
+                        "straight into the Pi rather than through a hub, also helps.")
+            return ("Close other busy programs. On a Raspberry Pi, tick 'Slow PC mode' (Setup) "
+                    "and keep the sound interface off a shared USB hub.")
         if cpu_used / span < 0.5:
             return ("SARA FM wasn't busy -- other programs or Windows held the PC up (antivirus "
                     "scan, updates, browser, VARA/BPQ32). Close what you can; on a laptop, plug in "
@@ -1846,6 +2133,7 @@ class App(tk.Tk):
             "allow_qam64": bool(self.allow64_var.get()) if hasattr(self, "allow64_var") else True,
             "slow_pc_buffer": bool(self.slow_pc_var.get()) if hasattr(self, "slow_pc_var") else False,
             "no_coded_modes": bool(self.no_coded_var.get()) if hasattr(self, "no_coded_var") else False,
+            "scatter_bit_order": bool(self.scatter_var.get()) if hasattr(self, "scatter_var") else False,
             "targets": [list(t) for t in getattr(self, "targets", [])],
             "view": getattr(self, "_view", "full"),
             "gauge_title": self.gauge_title_var.get().strip() if hasattr(self, "gauge_title_var") else "",
@@ -1920,6 +2208,9 @@ class App(tk.Tk):
             self._apply_lite(st["slow_pc_buffer"])
         if isinstance(st.get("no_coded_modes"), bool) and hasattr(self, "no_coded_var"):
             self.no_coded_var.set(st["no_coded_modes"])
+        if isinstance(st.get("scatter_bit_order"), bool) and hasattr(self, "scatter_var"):
+            self.scatter_var.set(st["scatter_bit_order"])
+            self._on_scatter_change()
             self._apply_caps()
             self._apply_allow64()
         if st.get("kiss_allow"):
@@ -1973,11 +2264,13 @@ class App(tk.Tk):
         if not self.call_var.get().strip():
             messagebox.showwarning("Callsign needed", "Enter your callsign first.")
             return
-        try:
-            in_idx = int(self.in_dev_var.get().split(":")[0])
-            out_idx = int(self.out_dev_var.get().split(":")[0])
-        except Exception:
-            messagebox.showwarning("Devices", "Pick an input and output device.")
+        in_idx = self._device_index(self.in_dev_var.get(), want_input=True)
+        out_idx = self._device_index(self.out_dev_var.get(), want_input=False)
+        if in_idx is None or out_idx is None:
+            messagebox.showwarning(
+                "Devices", "Pick an input and output device.\n\n"
+                "If the lists are empty, press 'Find devices' first "
+                "(Settings > Devices, or the Setup tab on the web page).")
             return
         ptt_kwargs = {}
         if self.ptt_var.get() == PTT_CM108:
@@ -2015,9 +2308,19 @@ class App(tk.Tk):
             self.engine = AudioEngine(in_idx, out_idx, ptt_method=self.ptt_var.get(),
                                        ptt_kwargs=ptt_kwargs, tx_lead_ms=tx_lead_ms,
                                        rx_buffer_frames=self._rx_buffer_frames())
-            if self._rx_buffer_frames() != audio_io.RX_BUFFER_FRAMES:
-                self._log(f"Audio buffer: large ({self._rx_buffer_frames()} samples, "
-                          f"{self._rx_buffer_frames() / 48:.0f} ms) -- Slow PC setting.")
+            # v0.9.105: what the engine really got (an int; a stand-in engine
+            # in a test may have anything there, and this must not throw --
+            # an exception here ends in a message box, which in a window with
+            # nobody at it waits for a click that never comes)
+            got = getattr(self.engine, "rx_buffer_frames", None)
+            if not isinstance(got, int):
+                got = self._rx_buffer_frames()
+            if got != self._rx_buffer_frames():
+                self._log(f"Audio buffer: {got} samples ({got / 48:.0f} ms). A longer one loses "
+                          f"audio on a USB sound interface here, so Slow PC mode does not enlarge "
+                          f"it -- the slack it is for is in SARA FM's own queues.")
+            elif got != audio_io.RX_BUFFER_FRAMES:
+                self._log(f"Audio buffer: large ({got} samples, {got / 48:.0f} ms) -- Slow PC setting.")
             t_ptt = time.time()
             self.engine.start()
             t_audio = time.time()
@@ -2027,7 +2330,12 @@ class App(tk.Tk):
                           f"can't respond meanwhile (Windows may say 'Not Responding').")
             self._report_slow_hid()
         except Exception as e:
-            messagebox.showerror("Audio error", str(e))
+            # v0.9.101: AudioEngine.start() says which step failed and with
+            # which device. Field (v0.9.100, first Pi): "Audio error: open
+            # failed" was hidapi refusing the CM108 for want of permission,
+            # with the sound card in perfect health -- an hour spent on the
+            # wrong half of the problem.
+            messagebox.showerror("Could not start SARA FM", str(e))
             self.engine = None
             return
         self._on_verbose_rx_change()  # apply current checkbox state to the new receiver
@@ -2039,6 +2347,12 @@ class App(tk.Tk):
         self._apply_dcd_mode()
         self._save_settings()          # a working configuration is worth keeping
         self.engine.on_carrier_wait = self._on_carrier_wait
+        # v0.9.175: only scatter towards a station that has told us it
+        # understands the ordering (link_adapt.CAP_SCATTER). Auto mode only --
+        # a forced modulation stays exactly as the operator set it.
+        self.engine.scatter_ok_for = (
+            lambda dest: bool(self._auto()) and link_adapt.SCATTER_ENABLED
+            and self.speed.peer_scatters(dest))
         # Fired at the real broadcast moment (see AudioEngine.transmit),
         # not when _bridge_transmit was merely called -- a transmission
         # that queued up behind others at _tx_lock needs its self-echo
@@ -2057,6 +2371,7 @@ class App(tk.Tk):
         if not self.bridge:
             self._toggle_bridge()        # v0.9.36: the KISS bridge is always on while running
         self._run_sig = self._engine_sig()       # v0.9.89: what this start used
+        self._run_started_s = time.monotonic()
         self._log(f"Started. {ofdm.NUM_CARRIERS} subcarriers, "
                    f"{ofdm.GROSS_BPS if hasattr(ofdm, 'GROSS_BPS') else ''}"
                    f" version {ofdm.VERSION}")
@@ -2138,9 +2453,17 @@ class App(tk.Tk):
         try:
             self.bridge.start(port=port, host=host, allow=allow)
         except OSError as e:
+            # v0.9.108: and try again in a moment. A station whose KISS port
+            # never came up is off the air for BPQ32 and Winlink Express,
+            # and on a headless one nobody is there to press Start again.
             messagebox.showerror("Bridge error", f"Could not start KISS server on port {port}: {e}")
             self.bridge = None
+            if self.engine is not None and not getattr(self, "_bridge_retry", False):
+                self._bridge_retry = True
+                self._log("Trying the KISS port again in 5 s.")
+                self.after(5000, self._retry_bridge)
             return
+        self._bridge_retry = False
         if self._modulation() == ofdm.MOD_BPSK:
             # v0.8.4: field (v0.8.3) -- a BBS bridged in BPSK stalled two
             # downloads: a 7 x 256-byte BPSK window is ~21 s on the air, longer
@@ -2174,6 +2497,16 @@ class App(tk.Tk):
         except OSError:
             pass
         return sorted(ips)
+
+    def _retry_bridge(self):
+        """v0.9.108: one more go at the KISS port, if the modem is still on
+        and nothing else has started the bridge meanwhile."""
+        self._bridge_retry = False
+        if self.engine is not None and self.bridge is None:
+            try:
+                self._start_bridge()
+            except Exception as e:
+                self._log(f"KISS port still not available: {e}")
 
     def _stop_bridge(self):
         self._stop_chat_server()
@@ -2221,7 +2554,35 @@ class App(tk.Tk):
             f"session {r.session_bps():.0f} bps, {throughput.fmt_bytes(r.total_bytes)} "
             f"in {throughput.fmt_elapsed(r.elapsed())}     "
             f"TX {t.rate_bps():.0f} bps  ·  {throughput.fmt_bytes(t.total_bytes)}"
-            + self._auto_note())
+            + self._air_note() + self._auto_note())
+
+    def _air_note(self) -> str:
+        """'  ·  air 5400 bps (16QAM Wide)' -- the ceiling, beside the
+        delivered rate (v0.9.167).
+
+        Field (DW1IRF, 2026-11-27): "Did we indeed get to as fast as 5,167
+        bps? Our speed gauge only tops 3k and I am not sure I even saw it go
+        up to the 3k limit." The gauge was right and the figure was right:
+        the gauge shows what is DELIVERED, and 5,167 was the air rate. He
+        also asks whether VARA FM's 566/1188/2390/3188/4252/5668 are
+        delivered or level rates -- they are a fixed ladder, so they are the
+        equivalent of THIS number, which is why its display looks so much
+        bigger than ours for a message that takes the same time.
+
+        Showing both, side by side, makes that comparison honest without
+        anyone having to do the arithmetic. The gap between them is the
+        overhead, which is where the remaining speed actually is.
+        """
+        try:
+            peer = getattr(self, "_last_tx_peer", None)
+            mod = self.speed.mode_for(peer) if (self._auto() and peer) \
+                else self._modulation()
+            if mod is None:
+                return ""
+            return (f"  ·  air {ofdm.air_bps(mod):.0f} bps "
+                    f"({link_adapt.NAMES.get(mod, self._mod_name(mod))})")
+        except Exception:
+            return ""
 
     def _auto_note(self) -> str:
         """'   ·  Auto: QPSK Wide to K6IRF-10' while Auto is on (v0.9.0)."""
@@ -2313,6 +2674,18 @@ class App(tk.Tk):
             self._log("Verbose RX diagnostics ON — every rejected candidate will be logged.")
 
     def _on_carrier_wait(self, seconds: float):
+        # v0.9.180: record who the wait was for before anything else. The
+        # engine's own reading of the channel is in last_wait_info; the time
+        # of the last frame decoded from the station being worked tells us
+        # whether that reading was them or somebody else entirely.
+        try:
+            info = getattr(self.engine, "last_wait_info", None) if self.engine else None
+            self.channel_share.note_hold(
+                seconds,
+                last_peer_rx_s=self.__dict__.get("_last_peer_rx_s"),
+                level_dbfs=(info[0] if info else None))
+        except Exception:
+            pass
         # Called from a transmit thread, not the GUI thread -- hop over.
         # Always on (not gated behind Verbose RX): a station waiting out
         # a meaningful chunk of the carrier-sense timeout before every
@@ -2331,7 +2704,14 @@ class App(tk.Tk):
             by = getattr(self.engine, "last_wait_by", None)
             # v0.7.6: open-squelch radios are detected by spectrum (carrier
             # quieting the hiss), not loudness -- say so, so the log reads right.
-            msg += "; carrier detected by spectrum)" if by in ("spectrum", "both") else ")"
+            # v0.9.100: in SARA-PP-only mode neither detector is consulted.
+            msg += ("; held by another SARA FM station's carrier)" if by == "sara" else
+                    "; carrier detected by spectrum)" if by in ("spectrum", "both") else ")")
+        direct = getattr(self.engine, "last_wait_direct", 0.0) if self.engine else 0.0
+        if direct >= 0.5:
+            # v0.9.100: most of a long wait is usually the other station still
+            # sending the rest of its window, which is nothing to fix.
+            msg += f"  ({direct:.1f}s of it while another station was still sending)"
         if self.engine is not None and getattr(self.engine, "last_relay_yield", 0.0) >= 0.5:
             msg += f"  (and {self.engine.last_relay_yield:.1f}s leaving the channel to the digipeater's relay first)"
         if self.engine is not None and getattr(self.engine, "last_wait_gave_up", False):
@@ -2619,6 +2999,7 @@ class App(tk.Tk):
             return
         my_call = self.call_var.get().strip().upper()
         target = self.target_var.get().strip().upper() or "*"
+        App._remember_target(self, target)   # v0.9.114
         self.seq_counter = (self.seq_counter + 1) % 256
         seq = self.seq_counter
         if modulation is None and self._auto():
@@ -2656,6 +3037,8 @@ class App(tk.Tk):
         if w is not None:
             self._ping_win_seq = seq
             w.set_pinging(seq)
+        self._ping_rec(state="pinging", seq=seq, local=my_call, remote=target,
+                       you=None, they=None, carriers=[None, None], rtt=None, advice=[])
 
     def _transmit_thread(self, payload: bytes, modulation: int):
         try:
@@ -2730,6 +3113,19 @@ class App(tk.Tk):
         pl[key] = new
         return new
 
+    def _ping_rec(self, **kw):
+        """v0.9.111: record what the Ping window would be showing. The window
+        may not exist -- on the Pi there is often no screen at all -- so this
+        is kept whether or not one is open, and the web page draws from it."""
+        try:
+            st = getattr(self, "ping_state", None)
+            if not isinstance(st, dict):
+                st = self.ping_state = {}
+            st.update(kw)
+            st["t"] = time.time()
+        except Exception:
+            pass
+
     def _check_timeout(self, seq, my_call, target):
         if seq in self.outstanding:
             del self.outstanding[seq]
@@ -2738,6 +3134,8 @@ class App(tk.Tk):
             w = self._ping_window(open_it=False)
             if w is not None and seq == self._ping_win_seq:
                 w.set_timeout()
+            if seq == (getattr(self, "ping_state", None) or {}).get("seq"):
+                self._ping_rec(state="timeout")
             at = getattr(self, "autotune", None)
             if at and seq == at.get("seq"):
                 self._autotune_on_timeout()
@@ -2814,6 +3212,12 @@ class App(tk.Tk):
         if getattr(self, "tx_lamp", None) is not None:
             self.tx_lamp.set(tx)
             self.rx_lamp.set(rx and not tx)
+        web = getattr(self, "web", None)          # v0.9.110: see WebUI._lamp_since
+        if web is not None:
+            if tx:
+                web.note_lamp("tx")
+            elif rx:
+                web.note_lamp("rx")
 
     def _update_dcd(self):
         self._update_lamps()
@@ -2876,11 +3280,30 @@ class App(tk.Tk):
     def _meter_x(self, db: float) -> int:
         return int(max(0.0, min(1.0, (db + 60.0) / 60.0)) * self.METER_W)
 
+    # v0.9.126: how long the web page's peak hold looks back. The page polls
+    # every 350 ms at best and reads whatever the needle happens to show; a
+    # pong is a burst of well under a second, so it usually falls between two
+    # polls and the browser's meter never moves -- while open-squelch hiss,
+    # being continuous, always registers. Field (DW1IRF-5): "with actual
+    # sound from a Pong the rx level doesn't move at all, only when a loud
+    # noise". The desktop window is unaffected: its needle runs at 15 fps.
+    RX_PEAK_HOLD_S = 3.0
+
     def _update_meter(self, rms: float):
         db = tuning.dbfs(rms)
         g = getattr(self, "gauge", None)
         if g is not None:
             g.set_level(db)
+        # Remember the recent levels so a reader sampling slowly still sees
+        # the loudest moment rather than whatever instant it caught.
+        recent = getattr(self, "_rx_recent", None)
+        if recent is None:
+            recent = self._rx_recent = collections.deque(maxlen=256)
+        now = time.time()
+        recent.append((now, db))
+        cut = now - self.RX_PEAK_HOLD_S
+        while recent and recent[0][0] < cut:
+            recent.popleft()
         color = "red" if db > -3 else ("#3c3" if tuning.in_target(db) else "#cc3")
         self.meter.coords(self.meter_bar, 0, 4, self._meter_x(db), 12)
         self.meter.itemconfigure(self.meter_bar, fill=color)
@@ -3092,25 +3515,107 @@ class App(tk.Tk):
     # sender isn't done, and a 0.2 s gap isn't the end of its turn.
     MID_WINDOW_HOLD_S = 6.0          # longest frame (BPSK ~3.4 s) + gap + margin
 
-    def _note_peer_burst(self, ax_frames):
+    # v0.9.97: the 1.2 s wait is only needed for a station that UNKEYS between
+    # the frames of a window (Winlink Express hands over one frame at a time).
+    # BPQ32's windows go out as one keyed burst: when that carrier drops, the
+    # window is over, and waiting another 1.2 s only slowed every turnaround
+    # (measured, 0.9.88 logs: ack keyed 1.45 s after the burst ended, against
+    # 0.2 s before -- about 11% of a large transfer). So SARA FM now watches
+    # how each station keys: two frames of a window with the carrier held
+    # between them, twice in a row, and its windows are taken to end with the
+    # carrier; one unkeyed gap inside a window and the wait is back for 10 min.
+    PEER_KEYING_TTL_S = 600.0
+    PEER_BURST_PAIRS = 2
+
+    def _note_peer_burst(self, ax_frames, rx_time: float | None = None):
         """Air frame heard from another station: is its window still going?
         (an I frame and no poll/final bit on anything in it)"""
-        more = False
+        more, src = False, None
         for f in ax_frames:
             p = link_adapt.ax25_parse(f)
             if p is None:
                 continue
+            if src is None:
+                src = p[1]
             ctrl = p[2]
             if ctrl & 0x10:
                 more = False
                 break
             if ctrl & 0x01 == 0:
                 more = True
-        self._peer_burst = (time.time(), more)
+        now = time.time()
+        _pt, prev_more = getattr(self, "_peer_burst", (0.0, False))
+        prev_src, prev_rx = getattr(self, "_peer_burst_src", None), getattr(self, "_peer_burst_rx", None)
+        eng = getattr(self, "engine", None)
+        # v0.9.99: ...and only if this station did not transmit in between.
+        # Field (v0.9.98, DX1PAR <- DW1IRF): BPQ32 ends a window without a
+        # poll bit, DX1PAR acknowledges within 6 s, the next window starts --
+        # and its first frame was paired with the LAST frame of the window
+        # before. The "gap" found between them was DX1PAR's own transmission
+        # (channel "fell to -14 dBFS": its own radio's noise). All four
+        # "unkeyed between two frames" lines in that report came straight
+        # after DX1PAR's own acknowledgment, and each one brought the 1.2 s
+        # wait back for ten minutes.
+        own_tx = getattr(eng, "_last_tx_end", 0.0) or 0.0
+        if (src and rx_time and prev_rx and prev_src == src and prev_more
+                and 0 < rx_time - prev_rx < App.MID_WINDOW_HOLD_S
+                and not own_tx > prev_rx
+                and hasattr(eng, "clear_edges_between")):
+            keying = getattr(self, "_peer_keying", None)
+            if keying is None:
+                keying = self._peer_keying = {}
+            k = keying.setdefault(src, {"held": 0, "unkeyed_t": 0.0})
+            if eng.clear_edges_between(prev_rx - 0.05, rx_time - 0.15):
+                if k["held"] >= App.PEER_BURST_PAIRS:
+                    self._log(f"{src} unkeyed between two frames of a window -- waiting for a real "
+                              f"end of its windows again before answering.")
+                App._log_burst_gap(self, src, eng, prev_rx - 0.05, rx_time - 0.15)
+                k["held"], k["unkeyed_t"] = 0, now
+            else:
+                k["held"] += 1
+        self._peer_burst = (now, more)
+        self._peer_burst_src, self._peer_burst_rx = src, rx_time
+
+    def _log_burst_gap(self, src, eng, t0: float, t1: float):
+        """v0.9.98: what the channel read in a gap inside another station's
+        window -- one line per session and station, for the station report."""
+        try:
+            import numpy as np
+            lv = eng.clear_edge_levels(t0, t1)
+            if not lv:
+                return
+            seen = getattr(self, "_gap_logged", None)
+            if seen is None:
+                seen = self._gap_logged = {}
+            seen[src] = seen.get(src, 0) + 1
+            if seen[src] > 3:
+                return
+            floor = getattr(eng, "noise_floor_rms", None)
+            sig = getattr(eng, "_last_sara_level_db", None)
+            fl = 20 * np.log10(max(floor, 1e-9)) if floor else None
+            low = min(lv)
+            msg = f"Gap inside {src}'s window: the channel fell to {low:.0f} dBFS"
+            if sig is not None:
+                msg += f" (its frames {sig:.0f}"
+                msg += f", this radio's idle noise {fl:.0f})" if fl is not None else ")"
+            # v0.9.99: the figures only. The verdict v0.9.98 added here
+            # ("its PC paused the transmit audio") leaned on the idle-noise
+            # figure, which at DX1PAR read -35 dBFS for a while on a radio
+            # whose squelch is closed (true idle: -70).
+            self._log(msg)
+        except Exception:
+            pass
+
+    def _peer_keys_whole_window(self, src) -> bool:
+        k = (getattr(self, "_peer_keying", None) or {}).get(src)
+        return bool(k) and k["held"] >= App.PEER_BURST_PAIRS \
+            and time.time() - k["unkeyed_t"] > App.PEER_KEYING_TTL_S
 
     def _peer_mid_window(self) -> bool:
         t, more = getattr(self, "_peer_burst", (0.0, False))
-        return more and time.time() - t <= App.MID_WINDOW_HOLD_S
+        if not (more and time.time() - t <= App.MID_WINDOW_HOLD_S):
+            return False
+        return not App._peer_keys_whole_window(self, getattr(self, "_peer_burst_src", None))
 
     def _tx_filter(self, payload: bytes):
         """Transmit thread, as each queued item is taken to go on the air
@@ -3186,7 +3691,22 @@ class App(tk.Tk):
         fresh for that station -- like reconnecting in VARA FM to get a new
         reading instead of staying stuck at a low speed."""
         p = link_adapt.ax25_parse(frame)
-        if p is None or not link_adapt.is_sabm(p[2]):
+        if p is None:
+            return
+        # v0.9.181: a DISC either way ends the session's adaptation, so a
+        # straggling report during teardown cannot drag the rung down and
+        # poison what the next connection resumes from. See
+        # link_adapt.SpeedController.session_closing.
+        if (p[2] & 0xEF) == 0x43:
+            try:
+                nxt_, heard_, _d = link_adapt.ax25_hops(frame)
+                who = (heard_ if incoming else nxt_) or (p[1] if incoming else p[0])
+                if who:
+                    self.speed.session_closing(who)
+            except Exception:
+                pass
+            return
+        if not link_adapt.is_sabm(p[2]):
             return
         # v0.9.37: a connect still on its way through a digipeater isn't a
         # connection here; speed and levels are for the radio hop
@@ -3251,6 +3771,44 @@ class App(tk.Tk):
     CARRIER_REPORT_EVERY = 20
     DISTORTION_GAP_DB = 18.0     # healthy links: 8-15 dB gap (preamble vs carriers); DV1UK ~20
 
+    def _note_caller_level(self, frame, ax_frames):
+        """v0.9.171: how loud this station arrives, before our RX gain.
+        Wrapped whole: a diagnostic must never cost a frame."""
+        try:
+            call = link_adapt.base_call(link_adapt.ax25_hops(ax_frames[0])[1] or "") \
+                if ax_frames else ""
+            self.caller_levels.note(call, getattr(frame, "level_dbfs", None),
+                                    self._current_profile()["rx_gain_db"])
+        except Exception:
+            pass
+
+    def _note_clock(self, frame, ax_frames):
+        """v0.9.163: file this frame's clock estimate under the station that
+        sent it. Wrapped whole: a diagnostic must never cost a frame.
+
+        v0.9.165, field (DW1IRF, 2026-11-26): 0.9.164 filed these under
+        ax25_hops()[0], which is the NEXT HOP -- the address the frame is
+        going TO, not the station it came from. So his first report bucketed
+        everything we received under "DW1IRF" (us, the addressee) plus the
+        beacon destinations "ID" and "WIDE1", mixing four gateways' sound
+        cards into one figure: spread 70 ppm, range -131 to +95. Exactly what
+        averaging several different clocks together looks like.
+
+        ax25_hops returns (next_hop, heard_from, digis). It is [1] that says
+        who transmitted, and through a digipeater it is the digipeater, which
+        is right -- the clock we measure is the clock of whoever keyed up.
+        """
+        try:
+            call = link_adapt.base_call(link_adapt.ax25_hops(ax_frames[0])[1] or "") \
+                if ax_frames else ""
+            self.clock_stats.note(call, getattr(frame, "clock_ppm_est", None))
+            # v0.9.180: and when it arrived, so a carrier-sense hold can be
+            # told apart from one caused by a station we are not working.
+            if call:
+                self._last_peer_rx_s = time.monotonic()
+        except Exception:
+            pass
+
     def _note_carriers(self, frame):
         """Accumulate the per-carrier diagnostic (ofdm_core._carrier_stats)
         for frames from OTHER stations, and every CARRIER_REPORT_EVERY frames
@@ -3269,6 +3827,31 @@ class App(tk.Tk):
         acc["n"] += 1
         if getattr(frame, "snr_db", None) is not None:
             acc.setdefault("pre", []).append(frame.snr_db)
+        # v0.9.165: the same figures, kept for the WHOLE run rather than
+        # reset every CARRIER_REPORT_EVERY frames.
+        #
+        # Field (DW1IRF, 2026-11-26): his station sends at a weighted 3446
+        # bps and is sent to at 1755 -- 90% of what reaches him is plain
+        # QPSK, 8% BPSK, almost nothing Wide, while all four gateways
+        # announce they decode 64QAM. They are not refusing; they are
+        # believing what his receiver reports, and his receiver is right:
+        # the one Wide check in that report shows 2062 Hz at 8.2% bit errors
+        # and S/N 5 dB, 2344 Hz at 6.7%/3 dB, 2531 Hz at 7.1%/3 dB. The top
+        # of his band is dead, so the far ends correctly stay narrow and
+        # everything he RECEIVES runs at half rate.
+        #
+        # That cost him two weeks because it was visible only in one check
+        # out of twenty-four, buried mid-log. It belongs in the report.
+        # Defensively: this is a diagnostic, and it is called from the RX
+        # path. Anything missing means no band report, never a lost frame.
+        store = getattr(self, "_carrier_total", None)
+        tot = store.setdefault(frame.modulation,
+                               {"n": 0, "freqs": freqs, "errs": 0, "bits": 0}) \
+            if store is not None else None
+        if tot is not None and len(tot["freqs"]) == len(freqs):
+            tot["n"] += 1
+            tot["errs"] = tot["errs"] + errs
+            tot["bits"] = tot["bits"] + bits
         acc["errs"] = acc["errs"] + errs
         acc["bits"] = acc["bits"] + bits
         acc["evm"] = acc["evm"] + evm
@@ -3937,10 +4520,93 @@ class App(tk.Tk):
             for l in App.tune_window_note(tt, chosen, means, target):
                 self._log("  " + l)                   # v0.9.79: the details stay in the log
         if self.engine and chosen is not None and not problem:
-            # v0.9.16: the Ping window showed the LAST test ping (e.g. a
-            # deliberately quiet 13% one: "input -48 dBFS", yellow). One
-            # ordinary ping at the level kept shows the real reading.
-            self.after(1500, self._send_ping)
+            # v0.9.16 sent ONE ordinary ping here, because the window was
+            # still showing the last test ping (a deliberately quiet 13% one:
+            # "input -48 dBFS", yellow) rather than the level kept.
+            #
+            # v0.9.170, field (DW1IRF, 2026-11-27): "during the tuning
+            # process there are times we see a good result but at the end of
+            # the auto tune process, it will leave it with a result where
+            # some maybe yellow or even red status, then saves it at the
+            # end... for those stations that should have a good result but
+            # due to our existing tuning process gets a bad result then it
+            # would be bad for that station."
+            #
+            # The CHOICE was never the problem -- txtune_choose takes the
+            # best mean of several pings per level. The last word was. One
+            # confirming ping is a single sample of something that varies by
+            # several dB, so it can land yellow or red while the level kept
+            # is genuinely the best; and with Auto selected that ping goes
+            # out as BPSK while the sweep measured QPSK Wide, so the figure
+            # on screen was not even in the same units as the decision.
+            #
+            # The confirmation is now as good as the decision: the same mode
+            # the sweep used, several pings, averaged -- and if it disagrees
+            # with the sweep, it says so instead of leaving a red box as the
+            # last thing the operator sees.
+            self._tune_confirm = {"target": target, "mod": tt.get("mod"),
+                                  "want": self.TUNE_CONFIRM_PINGS, "got": [],
+                                  "expect": means[chosen], "pct": int(round(chosen * 100))}
+            self.after(1500, self._tune_confirm_step)
+
+    TUNE_CONFIRM_PINGS = 3
+    # Below this, the confirmation is calling the sweep wrong rather than
+    # just reading a little differently.
+    TUNE_CONFIRM_DISAGREE_DB = 4.0
+
+    def _tune_confirm_step(self):
+        c = self.__dict__.get("_tune_confirm")
+        if not c or not self.engine:
+            return
+        if len(c["got"]) >= c["want"]:
+            return self._tune_confirm_done()
+        self._send_ping(modulation=c.get("mod"), want_carrier=True)
+        c["seq"] = self.seq_counter
+        # If a pong goes missing, do not wait for ever: take what we have.
+        self.after(6000, lambda n=len(c["got"]): self._tune_confirm_nudge(n))
+
+    def _tune_confirm_nudge(self, had):
+        c = self.__dict__.get("_tune_confirm")
+        if c and len(c["got"]) == had:
+            self._tune_confirm_done()
+
+    def _tune_confirm_on_pong(self, msg):
+        """A pong arrived while confirming the level just kept (v0.9.170)."""
+        c = self.__dict__.get("_tune_confirm")
+        if not c or msg.seq != c.get("seq"):
+            return False
+        if msg.report_carrier_snr_db is not None:
+            c["got"].append(float(msg.report_carrier_snr_db))
+        self.after(1200, self._tune_confirm_step)
+        return True
+
+    def _tune_confirm_done(self):
+        c = self.__dict__.pop("_tune_confirm", None)
+        if not c:
+            return
+        for line in App.tune_confirm_lines(c):
+            self._log("  " + line)
+
+    @staticmethod
+    def tune_confirm_lines(c) -> list:
+        """What the confirmation says, given what came back (v0.9.170)."""
+        tgt, pct, expect, got = c["target"], c["pct"], c["expect"], c["got"]
+        if not got:
+            return [f"Confirming TX {pct}% to {tgt}: no reply to the check pings. "
+                    f"The level was kept -- run Tune TX again while {tgt} is idle "
+                    f"if you want it verified."]
+        mean = sum(got) / len(got)
+        head = (f"Confirmed TX {pct}% to {tgt}: data carriers {mean:.0f} dB "
+                f"({tuning.carrier_verdict(mean)}) over {len(got)} check ping"
+                f"{'s' if len(got) != 1 else ''}")
+        if abs(mean - expect) < App.TUNE_CONFIRM_DISAGREE_DB:
+            return [f"{head} -- matches the {expect:.0f} dB measured while tuning."]
+        if mean < expect:
+            return [f"{head}, against {expect:.0f} dB while tuning.",
+                    f"The level kept is still the best of those tried; the band has got "
+                    f"worse since the sweep, or {tgt} is busy. Worth running again later."]
+        return [f"{head}, better than the {expect:.0f} dB measured while tuning -- "
+                f"conditions improved during the run."]
 
     def _handle_frame(self, frame: ofdm.DecodedFrame):
         my_call = self.call_var.get().strip().upper()
@@ -4029,19 +4695,28 @@ class App(tk.Tk):
                     self._log(f"     {msg.from_call} hears you: S/N {msg.report_snr_db:+d} dB "
                               f"({tuning.snr_verdict(msg.report_snr_db)}), input "
                               f"{msg.report_level_dbfs:d} dBFS before their RX gain")
+                # v0.9.111: worked out whether or not a window is open, so the
+                # web page gets the same figures on a phone.
+                report = ((msg.report_snr_db, msg.report_level_dbfs)
+                          if msg.report_snr_db is not None else None)
+                carriers = (link_adapt.carrier_snr_db(frame), msg.report_carrier_snr_db)
+                adv = (["-> " + a for a in tuning.report_advice(
+                    *(report or (None, None)), msg.from_call,
+                    carrier_db=msg.report_carrier_snr_db)] or ["Link looks good."])
+                self._tune_confirm_on_pong(msg)                # v0.9.170
+                tn = getattr(self, "_tune_note", None)          # v0.9.52: keep Tune's answer
+                if tn and tn[0] == msg.from_call.upper() and time.time() - tn[1] < 30:
+                    adv = tn[2]                                 # v0.9.79: only the answer
                 w = self._ping_window(open_it=False)
                 if w is not None and msg.seq == self._ping_win_seq:
-                    report = ((msg.report_snr_db, msg.report_level_dbfs)
-                              if msg.report_snr_db is not None else None)
                     w.set_result((frame.snr_db, frame.level_dbfs), report, rtt_ms / 1000.0,
-                                 carriers=(link_adapt.carrier_snr_db(frame), msg.report_carrier_snr_db))
-                    adv = (["-> " + a for a in tuning.report_advice(
-                        *(report or (None, None)), msg.from_call,
-                        carrier_db=msg.report_carrier_snr_db)] or ["Link looks good."])
-                    tn = getattr(self, "_tune_note", None)      # v0.9.52: keep Tune's answer
-                    if tn and tn[0] == msg.from_call.upper() and time.time() - tn[1] < 30:
-                        adv = tn[2]                             # v0.9.79: only the answer
+                                 carriers=carriers)
                     w.set_advice(adv)
+                if msg.seq == (getattr(self, "ping_state", None) or {}).get("seq"):
+                    self._ping_rec(state="ok", remote=msg.from_call.upper(),
+                                   you=[frame.snr_db, frame.level_dbfs],
+                                   they=list(report) if report else None,
+                                   carriers=list(carriers), rtt=rtt_ms / 1000.0, advice=adv)
                 at = getattr(self, "autotune", None)
                 if at and msg.seq == at.get("seq"):
                     self._autotune_on_pong(msg, frame)
@@ -4119,7 +4794,7 @@ class App(tk.Tk):
         if link_adapt.session_frames(ax_frames):
             self._last_session_activity = time.time()      # v0.9.48: not for UI beacons
         try:
-            self._note_peer_burst(ax_frames)               # v0.9.88
+            self._note_peer_burst(ax_frames, getattr(frame, "rx_time", None))   # v0.9.88 / v0.9.97
         except Exception:
             pass
         # v0.9.37: frames still on their way through a digipeater, and our own
@@ -4163,6 +4838,8 @@ class App(tk.Tk):
         self._note_frame(frame)
         self._note_carriers(frame)
         self._note_link(frame)
+        self._note_clock(frame, ax_frames)
+        self._note_caller_level(frame, ax_frames)
         path = link_adapt.path_str(ax_frames[0]) if ax_frames else ""
         path_note = f"  {path}" if path else ""
         if own_copy and len(own_copy) == len(ax_frames):
@@ -4820,6 +5497,31 @@ class App(tk.Tk):
         self.after(100, self._poll_engine)
 
     # ── Save Logs (v0.8.8) ──────────────────────────────────────────
+    @staticmethod
+    def _system_summary() -> str:
+        """v0.9.112: one build runs on Windows and on a Raspberry Pi, so the
+        report has to say which it came from -- reading a station report with
+        no idea of the machine behind it wastes the first question every
+        time."""
+        import platform as _pl
+        try:
+            if sys.platform.startswith("win"):
+                where = f"Windows {_pl.release()}"
+            elif sys.platform == "darwin":
+                where = f"macOS {_pl.mac_ver()[0] or ''}".strip()
+            else:
+                where = _pl.system() or "Linux"
+                try:                                   # a Pi names itself here
+                    with open("/proc/device-tree/model", "rb") as fh:
+                        model = fh.read().decode("utf-8", "replace").strip("\x00 \n")
+                    if model:
+                        where = model
+                except OSError:
+                    pass
+            return f"{where} ({_pl.machine()}), Python {_pl.python_version()}"
+        except Exception:
+            return sys.platform
+
     def _station_info(self) -> str:
         def v(name):
             try:
@@ -4829,13 +5531,14 @@ class App(tk.Tk):
         e = self.engine
         lines = [
             f"SARA FM station report -- {ofdm.VERSION}",
+            f"System:       {App._system_summary()}",
             f"Saved:        {time.strftime('%Y-%m-%d %H:%M:%S')}  (UTC{time.strftime('%z')})",
             f"Callsign:     {v('call_var')}",
             f"Target:       {v('target_var')}",
             f"Mode:         {v('mode_var')}",
             f"Modulation:   {v('modulation_var')}",
             f"DCD mode:     {v('dcd_mode_var')}",
-            f"Audio buffer: {'large (Slow PC)' if getattr(self, 'slow_pc_var', None) is not None and self.slow_pc_var.get() else 'normal'}"
+            f"Audio buffer: {App._buffer_summary(self)}"
             + ("   No C modes: on" if getattr(self, 'no_coded_var', None) is not None and self.no_coded_var.get() else ""),
             f"CPU:          {App._cpu_summary(self) if hasattr(self, '_cpu_hist') else 'not measured yet'}",
             f"Receiver:     {getattr(self, '_frames_seen', 0)} frames decoded this run; candidates turned away: "
@@ -4845,6 +5548,7 @@ class App(tk.Tk):
                if getattr(self, "_garbled_total", 0) else "")
             + (f"; sound-card clock correction {getattr(self, '_clock_ppm', 0.0):+.0f} ppm"
                if abs(getattr(self, "_clock_ppm", 0.0)) >= 300 else ""),
+            f"Bit ordering: {App._scatter_summary(self)}",
             f"Gateway:      {'on (one set of levels for callers)' if App._is_gateway(self) else 'off'}"
             + f"   saved levels for: {', '.join(t[0] for t in getattr(self, 'targets', []) if len(t) > 2 and t[2]) or 'no stations yet'}",
             f"Digipeater:   {'on' if v('digi_var') in (True, 'True', 1, '1') else 'off'}"
@@ -4865,9 +5569,314 @@ class App(tk.Tk):
                 lines.append(f"DCD now:      {e.dcd_state()}")
             except Exception:
                 pass
+        # v0.9.163: the sound-card offset per station, averaged over the
+        # session. This is the figure that decides whether transmissions can
+        # be lengthened -- 250 bytes is a DURATION cap forced by clock drift
+        # (see bpq_bridge.MAX_BATCH_BYTES), and the live correction cannot act
+        # on one frame's +-100 ppm estimate. Fifty frames can.
+        try:
+            cl = self.clock_stats.report_lines()
+            if cl:
+                lines.append("Clock offset per station (measured only -- nothing is corrected below "
+                             "500 ppm yet):")
+                lines.extend(cl)
+        except Exception:
+            pass
+        # v0.9.180: who the carrier-sense waits were actually for. Field
+        # (DW1IRF, 2026-11-30): 52 hold-offs totalling 228 seconds, none of
+        # them within 8 s of the station being worked -- four minutes of a
+        # twelve-minute test lost to a third station, and the only way to
+        # see it was to cross-reference two stations' logs by hand.
+        try:
+            run_s = None
+            started = self.__dict__.get("_run_started_s")
+            if started:
+                run_s = time.monotonic() - started
+            cs = self.channel_share.report_lines(
+                session_s=run_s, peer_name=(self.target_var.get().strip().upper() or None))
+            if cs:
+                lines.append("Channel sharing -- who the waits before transmitting were for:")
+                lines.extend(cs)
+        except Exception:
+            pass
+        # v0.9.163: what the other end says it can decode. Without this, a
+        # station stuck at 16QAM cannot tell whether the faster rungs are
+        # even reachable or its own link is the limit.
+        # v0.9.166: this section printed NOTHING in DW1IRF's 0.9.165 report
+        # even though that run logged 20 carrier checks, and a bare `except:
+        # pass` meant the report could not say whether there was no data or a
+        # fault. A diagnostic that fails silently is worse than no diagnostic:
+        # it cost a whole test run. It now always prints, and prints the
+        # reason when it has nothing.
+        lines.append("Receive band, whole run (bit errors per carrier):")
+        # v0.9.171: the gain that would suit everyone who calls here.
+        try:
+            nf = getattr(self.engine, "noise_floor_rms", None) if self.engine else None
+            nf_db = (20 * __import__("math").log10(nf)) if nf else None
+            rec, cl_lines = self.caller_levels.advice(
+                self._current_profile()["rx_gain_db"], nf_db)
+            lines.append("Callers heard, and the RX gain that would suit them"
+                         + (" (a gateway uses one gain for every caller):"
+                            if self._is_gateway() else ":"))
+            lines.extend(cl_lines)
+        except Exception as ex:
+            lines.append(f"Callers heard: (could not be worked out: {type(ex).__name__}: {ex})")
+        try:
+            bl = self._band_lines()
+            if bl:
+                lines.extend(bl)
+            else:
+                store = getattr(self, "_carrier_total", None)
+                if store is None:
+                    lines.append("  (not collected -- no accumulator on this run)")
+                elif not store:
+                    lines.append("  (no per-carrier data: no frames carried carrier "
+                                 "statistics this run)")
+                else:
+                    lines.append("  (per-carrier data present but unreportable: "
+                                 + "; ".join(f"mode {k}: n={v.get('n')}, "
+                                             f"freqs={0 if v.get('freqs') is None else len(v.get('freqs'))}, "
+                                             f"errs={type(v.get('errs')).__name__}"
+                                             for k, v in list(store.items())[:4]) + ")")
+        except Exception as ex:
+            lines.append(f"  (could not be worked out: {type(ex).__name__}: {ex})")
+        try:
+            pl = self._peer_caps_lines()
+            if pl:
+                lines.append("Far stations' decoders:")
+                lines.extend(pl)
+        except Exception:
+            pass
         lines.append(f"Python:       {sys.version.split()[0]}   frozen build: {bool(getattr(sys, 'frozen', False))}")
         lines.append(f"Platform:     {sys.platform}")
         return "\n".join(lines) + "\n"
+
+    def _band_lines(self):
+        """v0.9.165: how the receive band actually performed, over the run.
+
+        The top of the audio band is where a de-emphasised tap dies, and it
+        is also where the Wide modes live -- so this one block says whether
+        the faster rungs are reachable at all. Reported as bit errors per
+        carrier, because that is what the far end's rate control acts on.
+        """
+        import math
+        out = []
+        for mod, t in sorted(self._carrier_total.items()):
+            if not t["n"]:
+                continue
+            freqs = t["freqs"]
+            try:
+                errs = list(t["errs"]); bits = list(t["bits"])
+            except TypeError:
+                continue
+            # v0.9.167: `not freqs` on a numpy array raises "The truth value
+            # of an array with more than one element is ambiguous" -- which is
+            # exactly what DW1IRF's 0.9.166 report printed, because carrier
+            # statistics arrive as numpy arrays and the tests built them from
+            # Python lists. Length, not truthiness.
+            if len(freqs) != len(errs) or len(freqs) == 0:
+                continue
+            pct = [100.0 * e / b if b else 0.0 for e, b in zip(errs, bits)]
+            name = link_adapt.NAMES.get(mod, str(mod))
+            out.append(f"  {name} -- {t['n']} frames")
+            out.append("    " + "  ".join(f"{int(f)}:{p:.1f}%" for f, p in zip(freqs, pct)))
+            # The tilt, in one sentence: bottom third against top third.
+            k = max(1, len(pct) // 3)
+            lo = sum(pct[:k]) / k
+            hi = sum(pct[-k:]) / k
+            worst = max(range(len(pct)), key=lambda i: pct[i])
+            if hi > 1.0 and hi > lo * 3:
+                # v0.9.169, field (DW1IRF, 2026-11-27). 0.9.165-0.9.168 called
+                # this a de-emphasised audio tap and I repeated that to him as
+                # hardware advice three times. His next report had both Wide
+                # modes in it, over the SAME carriers:
+                #
+                #   QPSK Wide    (20 frames)  2062:4.5%  2531:4.1%
+                #   16QAM Wide C (35 frames)  2062:0.1%  2531:0.1%
+                #
+                # 16QAM needs MORE signal than QPSK, so a band that is rolled
+                # off would fail there first. It was spotless. The band was
+                # never tilted: QPSK Wide is the mode the rate control drops
+                # TO when a link is struggling, so that bucket holds only
+                # bad-moment frames, and in a marginal frame the top carriers
+                # go first because they are always the weakest.
+                #
+                # So this measures WHEN a mode is used as much as how the band
+                # behaves, and it must not pass itself off as the latter. A
+                # cleaner mode over the same carriers settles it, and nothing
+                # built from a handful of frames gets to accuse the hardware.
+                # v0.9.172, field (2026-11-28). 4I1JKA's own report settled
+                # this, because it carried BOTH Wide modes on one evening:
+                #
+                #   16QAM Wide (151 frames)  2062:0.1%  2531:0.1%   clean
+                #   QPSK Wide   (60 frames)  2062:2.1%  2531:1.8%   "tilted"
+                #
+                # One receiver, one night. So a tilt in QPSK Wide is about
+                # WHEN that mode is used, not about anybody's audio -- it is
+                # the rung the rate control falls back to when a link is
+                # already struggling, and the top carriers always go first in
+                # a marginal frame.
+                #
+                # DW1IRF's report fired the hardware verdict again anyway,
+                # on 53 QPSK Wide frames, purely because that run happened to
+                # contain no faster Wide mode to compare against. The same
+                # station, the same radio, had been cleared a day earlier.
+                # A diagnosis that flips with which modes a run happened to
+                # use is not a diagnosis.
+                #
+                # So the accusation now has to come from the FASTEST Wide
+                # mode the station actually received. A fallback rung alone
+                # proves nothing either way, and says so.
+                cleaner = self._cleaner_mode_over(freqs, hi, mod)
+                faster = self._faster_wide_seen(mod)
+                if cleaner:
+                    out.append(f"    -> the top carriers look poor HERE, but {cleaner} "
+                               f"runs the same carriers clean, and it needs a better "
+                               f"signal than this mode does. So the band is fine: these "
+                               f"are the frames from moments when the link was already "
+                               f"struggling, which is when this mode gets used.")
+                elif faster:
+                    out.append(f"    -> the top carriers look poor HERE, but this is the "
+                               f"rung the speed drops TO when a link is struggling, and "
+                               f"{faster} ran these same carriers this session. These are "
+                               f"the bad moments, not the band.")
+                elif t["n"] < 150:
+                    out.append(f"    -> the top of the band looks worse than the bottom "
+                               f"({lo:.1f}% against {hi:.1f}%), worst at {int(freqs[worst])} "
+                               f"Hz -- but this is only {t['n']} frames, and this mode is "
+                               f"used when a link is already struggling. Not evidence "
+                               f"about the band on its own.")
+                elif self._is_fallback_rung(mod):
+                    out.append(f"    -> the top of the band looks worse than the bottom "
+                               f"({lo:.1f}% against {hi:.1f}%) over {t['n']} frames -- but "
+                               f"this is the slowest Wide rung, the one a link falls back "
+                               f"to, so its frames are the struggling moments whether or "
+                               f"not the band is tilted. Nothing faster was received here "
+                               f"to compare with. Ask the far station for its own report: "
+                               f"if it hears YOU clean at the top, the difference is on "
+                               f"this side.")
+                else:
+                    out.append(f"    -> the top of the band is far worse than the bottom "
+                               f"({lo:.1f}% against {hi:.1f}%), worst at {int(freqs[worst])} Hz, "
+                               f"over {t['n']} frames of the fastest Wide mode this station "
+                               f"received, with nothing sharing these carriers doing better. "
+                               f"That points at the receive audio path -- a tap after FM "
+                               f"de-emphasis rolls off the top at about 6 dB an octave.")
+            elif max(pct) < 0.5:
+                out.append("    -> the whole band is clean; nothing here is holding the speed down.")
+            else:
+                out.append(f"    -> worst carrier {int(freqs[worst])} Hz at {max(pct):.1f}%.")
+        return out
+
+    def _wide_rank(self, mod):
+        try:
+            return list(link_adapt.LADDER).index(mod)
+        except (ValueError, AttributeError):
+            return -1
+
+    def _faster_wide_seen(self, this_mod):
+        """A faster rung over the same carriers that this run also used
+        (v0.9.172). Its existence means this mode's frames are the fallback
+        moments, whatever they look like."""
+        here = self._wide_rank(this_mod)
+        best = None
+        for mod, t in self._carrier_total.items():
+            if mod == this_mod or not t.get("n") or self._wide_rank(mod) <= here:
+                continue
+            # `t.get("freqs") or []` would raise here: carrier data is numpy,
+            # and `or` on an array asks for its truth value. Same trap as
+            # v0.9.167, two lines of new code later.
+            f2 = t.get("freqs")
+            if f2 is None or len(f2) != len(self._carrier_total[this_mod]["freqs"]):
+                continue
+            if best is None or t["n"] > best[1]:
+                best = (link_adapt.NAMES.get(mod, str(mod)), t["n"])
+        return best[0] if best else None
+
+    def _is_fallback_rung(self, this_mod):
+        """The slowest Wide rung -- the one a struggling link drops to.
+
+        v0.9.172: its frames are the bad moments by definition, so it may
+        never accuse the hardware however many of them there are. Only a
+        tilt in a rung the rate control chose while things were GOING WELL
+        says anything about the band.
+        """
+        try:
+            wide = [m for m in link_adapt.LADDER if ofdm.is_wide(m)]
+            return bool(wide) and this_mod == wide[0]
+        except Exception:
+            return True      # unsure: do not accuse
+
+    def _cleaner_mode_over(self, freqs, hi_pct, this_mod):
+        """Another mode using these same carriers, with a clean top, that
+        needs at least as good a signal as this one (v0.9.169).
+
+        If one exists, the carriers are provably fine and this mode's figures
+        are telling us about the moments it gets used, not about the band.
+        """
+        try:
+            order = list(link_adapt.LADDER)
+            here = order.index(this_mod) if this_mod in order else -1
+        except Exception:
+            return None
+        best = None
+        for mod, t in self._carrier_total.items():
+            if mod == this_mod or not t.get("n"):
+                continue
+            f2 = t.get("freqs")
+            if f2 is None or len(f2) != len(freqs) or list(f2) != list(freqs):
+                continue
+            try:
+                idx = order.index(mod)
+            except ValueError:
+                continue
+            if here >= 0 and idx < here:
+                continue              # an easier mode proves nothing
+            errs, bits = list(t["errs"]), list(t["bits"])
+            pct = [100.0 * e / b if b else 0.0 for e, b in zip(errs, bits)]
+            k = max(1, len(pct) // 3)
+            if sum(pct[-k:]) / k < max(0.5, hi_pct / 4.0):
+                name = link_adapt.NAMES.get(mod, str(mod))
+                if best is None or t["n"] > best[1]:
+                    best = (name, t["n"])
+        return best[0] if best else None
+
+    def _peer_caps_lines(self):
+        """v0.9.163: what each station we have sent to says it can decode.
+
+        Field (DW1IRF, 2026-11-25): "I am not sure how VARA FM can use a
+        higher speed even though using the same setup we have now." Part of
+        answering that is knowing whether the faster rungs are reachable at
+        all -- the ladder skips any mode the far end has not announced, so a
+        station that never advertises 64QAM pins us at 16QAM however good the
+        link is, and nothing in the report used to say so.
+        """
+        out = []
+        try:
+            peers = dict(self.speed.peers)
+        except Exception:
+            return out
+        for call, p in sorted(peers.items()):
+            caps = getattr(p, "caps", 0) or 0
+            have = []
+            if caps & link_adapt.CAP_QAM16:
+                have.append("16QAM")
+            if caps & link_adapt.CAP_QAM64:
+                have.append("64QAM")
+            if caps & link_adapt.CAP_CODED:
+                have.append("coded")
+            mode = link_adapt.NAMES.get(link_adapt.LADDER[p.idx], "?") \
+                if 0 <= getattr(p, "idx", -1) < len(link_adapt.LADDER) else "?"
+            if not caps:
+                note = "has not said -- no report from them yet, so only the " \
+                       "modes every station decodes are offered"
+            else:
+                note = "decodes " + ", ".join(have)
+                top = ("64QAM Wide" if caps & link_adapt.CAP_QAM64 and caps & link_adapt.CAP_CODED
+                       else "16QAM Wide" if caps & link_adapt.CAP_QAM16 else "QPSK Wide")
+                note += f"; fastest rung this allows: {top}"
+            out.append(f"  {call:<12s} now {mode}, {note}")
+        return out
 
     def _save_logs(self):
         out_dir = log_bundle.desktop_dir() or app_dir()
@@ -4892,17 +5901,36 @@ class App(tk.Tk):
                             f"Saved:\n{path}\n\nAttach this one file to your email or message "
                             f"to the sysop. It contains this station's log and settings.")
 
+    def _buffer_summary(self) -> str:
+        """v0.9.107: the setting AND what the sound card really got -- off
+        Windows the period is capped (see audio_io.MAX_PERIOD_FRAMES_UNIX),
+        so a report saying "large (Slow PC)" was telling the reader
+        something that wasn't happening."""
+        asked = getattr(self, "slow_pc_var", None) is not None and self.slow_pc_var.get()
+        got = getattr(getattr(self, "engine", None), "rx_buffer_frames", None)
+        name = "large (Slow PC)" if asked else "normal"
+        if not isinstance(got, int):
+            return name
+        return f"{name}, in use {got} samples ({got / 48:.0f} ms)"
+
+    def write_report(self, out_dir: str | None = None) -> str:
+        """v0.9.106: write the station report and return its path. No dialogs,
+        so the web page (a Raspberry Pi has no Desktop and no one at the
+        screen) can ask for one too."""
+        out_dir = out_dir or log_bundle.desktop_dir() or app_dir()
+        logs = [p for p in getattr(self.session_log, "_opened", []) if os.path.isfile(p)]
+        path = log_bundle.make_report(self.call_var.get(), self._station_info(), logs, out_dir)
+        self._log(f"Report saved: {path} ({os.path.getsize(path) / 1024:.0f} kB)")
+        return path
+
     def _save_report(self):
         """v0.9.21: this run's log as one small text file on the Desktop."""
-        out_dir = log_bundle.desktop_dir() or app_dir()
-        logs = [p for p in getattr(self.session_log, "_opened", []) if os.path.isfile(p)]
         try:
-            path = log_bundle.make_report(self.call_var.get(), self._station_info(), logs, out_dir)
+            path = self.write_report()
         except Exception as ex:
             messagebox.showerror("Save Report", f"Could not save the report: {ex}")
             return
         kb = os.path.getsize(path) / 1024
-        self._log(f"Report saved: {path} ({kb:.0f} kB)")
         try:
             if sys.platform.startswith("win"):
                 import subprocess

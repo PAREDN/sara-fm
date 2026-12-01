@@ -22,6 +22,7 @@ import ofdm_core as ofdm
 import protocol as proto
 import kiss
 import socket
+import gc
 import threading
 import time as _time
 import tempfile as _tempfile
@@ -47,6 +48,14 @@ results = []
 
 
 def check(name, condition, detail=""):
+    # v0.9.98 build fix: Python's automatic clean-up is switched off for this
+    # suite (see the bottom of the file) and done here instead, on the main
+    # thread only. Left automatic, it could run inside a network test's
+    # thread and throw away window objects of an earlier GUI test there --
+    # Tk then stops the whole run ("Tcl_AsyncDelete: async handler deleted by
+    # the wrong thread"; seen on Windows building 0.9.98).
+    if threading.current_thread() is threading.main_thread():
+        gc.collect()
     status = PASS if condition else FAIL
     results.append((name, status, detail))
     print(f"[{status}] {name}" + (f" — {detail}" if detail else ""))
@@ -2877,7 +2886,10 @@ def test_network_kiss_access():
     br.start(port=18170, host="0.0.0.0", allow=bpq_bridge.parse_allowlist("127.0.0.1")[0])
     _time.sleep(0.2)
     c = connect("127.0.0.2", 18170)
-    _time.sleep(0.3)
+    for _ in range(40):                      # up to 4 s on a busy PC
+        _time.sleep(0.1)
+        if "not in the allowed list" in status[-1]:
+            break
     check("a client outside the allow-list is refused and logged",
           closed(c) and "not in the allowed list" in status[-1], status[-1])
     br.stop()
@@ -3297,6 +3309,42 @@ def test_dcd_holds_through_missed_header():
         tail3 = busy3[blk((lead + len(sig)) / SR + 0.6):]
         check(f"noise 6 dB over the station's frames after the burst (DX1FLR): busy {sum(tail3) * 1024 / SR:.1f}s",
               sum(tail3) * 1024 / SR < 0.3)
+        # v0.9.98, field (v0.9.97, DX1PAR <- DW1IRF): frames at -16 dBFS, radio
+        # noise after them at -13 -- inside the 3 dB level window, so DX1PAR
+        # held 3.5 s before every reply. Noise does not have a SARA FM
+        # signal's shape (see audio_io.CP_WINDOW_S).
+        from scipy.signal import butter, sosfilt
+        radio = butter(4, [300, 3000], "bandpass", fs=SR, output="sos")
+        for name, f_db, n_db, mod in (("DX1PAR: frames -16, noise -13", -16, -13, ofdm.MOD_QPSK_WIDE),
+                                      ("noise at exactly the frames' level", -20, -20, ofdm.MOD_QAM16_WIDE_C),
+                                      ("BPSK, noise 2 dB under", -15, -17, ofdm.MOD_BPSK)):
+            e = _os_engine()
+            e.dcd_mode = "sara"
+            e.busy_threshold_rms = lambda now=None: 10 ** (-43 / 20)
+            f = ofdm.frame_encode(bytes(range(200)), modulation=mod)
+            f = f / np.sqrt(np.mean(f ** 2))
+            g = 10 ** (f_db / 20)
+            tone = lambda sec: audio_io.fill_tone(int(sec * SR), 1.0) / audio_io.FILL_AMPLITUDE * np.sqrt(2)
+            sig = np.concatenate([tone(0.6), f, tone(0.2), f, tone(0.15)]) * g
+            nz = sosfilt(radio, rng.randn(5 * SR))
+            nz = nz / np.sqrt(np.mean(nz ** 2)) * 10 ** (n_db / 20)
+            y4 = np.concatenate([np.zeros(SR), sig, nz]) + 10 ** (-65 / 20) * rng.randn(SR + len(sig) + len(nz))
+            pcm4 = (np.clip(y4, -1, 1) * 32767).astype(np.int16)
+            busy4, got = [], 0
+            for i in range(0, len(pcm4) - 1023, 1024):
+                clock[0] += 1024 / SR
+                e._rx_callback(pcm4[i:i + 1024].tobytes(), 1024, None, 0)
+                while not e.frame_queue.empty():
+                    e.frame_queue.get()
+                    got += 1
+                busy4.append(e.is_channel_busy())
+            end = blk(1 + len(sig) / SR)
+            inside = busy4[blk(1.0) + 2:end - 1]
+            held = [k for k in range(end, len(busy4)) if busy4[k]]
+            hold_s = (max(held) - end + 1) * 1024 / SR if held else 0.0
+            check(f"{name}: both frames decoded, DCD busy through the burst, clear {hold_s:.1f}s after it",
+                  got == 2 and all(inside) and hold_s < 1.8, f"decoded {got}, clear blocks in burst "
+                  f"{len(inside) - sum(inside)}, held {hold_s:.2f}s")
         # own transmission since the last proof: our squelch tail doesn't extend it
         e._last_tx_end = clock[0] + 1
         e._last_sara_evidence = clock[0]
@@ -5109,6 +5157,84 @@ def test_speed_controller_rules():
     c.on_report("A", R(Q, 5, bad=3), now=80)
     check("a report about frames sent in another mode is ignored", c.mode_for("A", now=81) == W)
 
+    # v0.9.174: a measurement beats a prediction.
+    # Field (DV1UK -> DW1IRF-10, 2026-11-29): three climbs to 16QAM Wide C,
+    # each followed at once by "16QAM Wide C -> QPSK Wide (they report S/N
+    # 21 dB)" -- no losses, no FEC used. DW1IRF's receive mangles amplitude,
+    # so the carrier EVM median reads ~7 dB (under DOWN_CARRIER_DB's 12)
+    # while the coded mode delivered every frame.
+    C16 = ofdm.MOD_QAM16_WIDE_C
+    RC = lambda mode, snr, car, fec=0, bad=0: la.Report(mode, 7, bad, snr, fec, fec,
+                                                        caps=la.MY_CAPS, carrier_snr_db=car)
+
+    def climb_to_c16(peer, car=16):
+        """Walk a fresh controller up the ladder to 16QAM Wide C."""
+        cc = la.SpeedController(on_change=lambda *a: None)
+        t = 100.0
+        for _ in range(40):
+            m = cc.mode_for(peer, now=t)
+            if m == C16:
+                return cc, t
+            cc.on_report(peer, RC(m, 32, car), now=t)
+            t += 20.0
+        return cc, t
+
+    c3, t3 = climb_to_c16("D")
+    check("climbs to 16QAM Wide C on clean carriers", c3.mode_for("D", now=t3) == C16)
+    # The exact field report: carriers below the down threshold, nothing lost,
+    # no FEC used at all.
+    c3.on_report("D", RC(C16, 21, 7, fec=0, bad=0), now=t3 + 10)
+    check("a flawless report holds the mode even with carriers under the floor",
+          c3.mode_for("D", now=t3 + 11) == C16)
+    c3.on_report("D", RC(C16, 21, 7, fec=0, bad=0), now=t3 + 20)
+    check("...and keeps holding it, so the ladder stops flapping",
+          c3.mode_for("D", now=t3 + 21) == C16)
+    # Real trouble must still step it down, low carriers or not.
+    c3.on_report("D", RC(C16, 21, 7, fec=0, bad=1), now=t3 + 30)
+    check("a lost frame still steps down despite the flawless-report rule",
+          c3.mode_for("D", now=t3 + 31) != C16)
+
+    c4, t4 = climb_to_c16("E")
+    c4.on_report("E", RC(C16, 21, 7, fec=70), now=t4 + 10)
+    check("heavy FEC still steps down despite low carriers being ignored",
+          c4.mode_for("E", now=t4 + 11) != C16)
+
+    # v0.9.183: "flawless" here means the same thing the clean probe means by
+    # spotless -- FEC at or under CLEAN_PROBE_FEC_PCT -- because promoting on
+    # one bar and demoting on a tighter one makes the ladder oscillate. A
+    # report under that bar holds the mode; one above it still steps down.
+    c5, t5 = climb_to_c16("F")
+    c5.on_report("F", RC(C16, 21, 7, fec=la.CLEAN_PROBE_FEC_PCT + 8), now=t5 + 10)
+    check("a report dirtier than the probe's own bar still steps down on low carriers",
+          c5.mode_for("F", now=t5 + 11) != C16)
+    c5b, t5b = climb_to_c16("Fb")
+    c5b.on_report("Fb", RC(C16, 21, 7, fec=la.CLEAN_PROBE_FEC_PCT), now=t5b + 10)
+    check("...while one at that bar holds the mode (v0.9.183)",
+          c5b.mode_for("Fb", now=t5b + 11) == C16)
+
+    # And the rule must not help anything climb: poor carriers, flawless reports.
+    c6, t6 = climb_to_c16("G", car=4)
+    check("flawless reports with poor carriers never reach 16QAM Wide C",
+          c6.mode_for("G", now=t6) != C16)
+
+    # The rule is deliberately narrow; these two guard its edges.
+    c7, t7 = climb_to_c16("H")
+    c7.on_report("H", RC(C16, 15, 7, fec=0, bad=0), now=t7 + 10)   # 15 < DOWN_SNR_DB 16
+    check("a flawless report with a FADING preamble S/N still steps down",
+          c7.mode_for("H", now=t7 + 11) != C16)
+    c8 = la.SpeedController(on_change=lambda *a: None)
+    t8 = 100.0
+    for _ in range(40):                      # climb past the coded rung to uncoded 16QAM Wide
+        m = c8.mode_for("I", now=t8)
+        if m == ofdm.MOD_QAM16_WIDE:
+            break
+        c8.on_report("I", RC(m, 34, 26), now=t8)
+        t8 += 20.0
+    check("climbs to uncoded 16QAM Wide", c8.mode_for("I", now=t8) == ofdm.MOD_QAM16_WIDE)
+    c8.on_report("I", RC(ofdm.MOD_QAM16_WIDE, 30, 10, fec=0, bad=0), now=t8 + 10)
+    check("an UNCODED mode still steps down on low carriers, flawless or not",
+          c8.mode_for("I", now=t8 + 11) != ofdm.MOD_QAM16_WIDE)
+
     c2 = la.SpeedController()
     c2.on_report("B", R(Q, 20), now=0)                  # clean report (moderate signal)...
     c2.mode_for("B", now=10)                            # ...then we send a window
@@ -5194,34 +5320,25 @@ def test_distorted_signal_reported_honestly():
 
 
 def test_tx_underflow_counted():
-    """v0.9.7: transmit-audio underruns are counted (and still written in
-    full), and reported in the PC-not-keeping-up warning."""
+    """v0.9.7 counted transmit-audio underruns here, by asking PyAudio to
+    raise on one. v0.9.103: PyAudio CLOSES the stream when it raises, which
+    took the first Raspberry Pi off the air after its first transmission, so
+    SARA FM no longer asks. Gaps in the transmitted audio are measured by
+    _note_tx_feed instead (test_transmit_audio_never_pauses). The warning
+    still reports an underrun count if one reaches it another way."""
     import types
     import sara_pingpong as sp
     calls = []
 
     class S:
-        def __init__(self, fail):
-            self.fail = fail
-        def write(self, data, exception_on_underflow=False):
-            calls.append((len(data), exception_on_underflow))
-            if self.fail and exception_on_underflow:
-                raise OSError("Output underflowed", -9980)
+        def write(self, data):           # the only signature SARA FM uses now
+            calls.append(len(data))
     e = audio_io.AudioEngine.__new__(audio_io.AudioEngine)
-    e.tx_stream = S(True)
+    e.tx_stream = S()
     e._tx_write(b"abcd")
     e._tx_write(b"ef")
-    e.tx_stream = S(False)
-    e._tx_write(b"gh")
-    check("underflows counted (2), audio still handed over each time, count resets when read",
-          e.take_output_underruns() == 2 and len(calls) == 3 and e.take_output_underruns() == 0)
-
-    class Old:
-        def write(self, data):
-            calls.append(("old", len(data)))
-    e.tx_stream = Old()
-    e._tx_write(b"xyz")
-    check("a stream without the underflow option still works", calls[-1] == ("old", 3))
+    check("transmit audio is handed over plainly, and nothing is reopened",
+          calls == [4, 2] and e.take_tx_reopens() == 0, str(calls))
     logged = []
     g = types.SimpleNamespace(engine=types.SimpleNamespace(take_audio_health=lambda: (0, 0.0),
                                                            take_output_underruns=lambda: 4),
@@ -5379,10 +5496,19 @@ def test_auto_qam16_ladder():
     c.on_report("NEW", R(X, 19), now=50)
     check("16QAM Wide steps down to QPSK Wide below 20 dB (v0.9.16; was 23)", c.mode_for("NEW", now=51) == W)
     c2 = la.SpeedController()
+    # v0.9.182: FEC 8% is ONE repaired byte of the twelve a block can correct,
+    # and that now counts as spotless -- see CLEAN_PROBE_FEC_PCT. So this is
+    # the probe doing its job: 25 dB is under the 27 the normal step up wants,
+    # but the link has 92% of its FEC margin spare, so it tries faster.
     for t, rep in enumerate([R(Q, 31), R(Q, 31), R(W, 25, fec=8), R(W, 25, fec=8), R(W, 25, fec=8)]):
         c2.on_report("MID", rep, now=10 * t)
-    check("at 25 dB with FEC in use, 16QAM isn't tried (needs 27, or a spotless run)",
-          c2.mode_for("MID", now=60) == W)
+    check("at 25 dB using one FEC byte, the probe does try 16QAM (v0.9.182)",
+          c2.mode_for("MID", now=60) == X)
+    c2b = la.SpeedController()
+    for t, rep in enumerate([R(Q, 31), R(Q, 31), R(W, 25, fec=30), R(W, 25, fec=30), R(W, 25, fec=30)]):
+        c2b.on_report("MID2", rep, now=10 * t)
+    check("...but at 25 dB burning 30% of the FEC it still is not tried",
+          c2b.mode_for("MID2", now=60) == W)
     c3 = la.SpeedController()
     for t, rep in enumerate([R(Q, 31), R(Q, 31), R(W, 31), R(W, 31)]):
         c3.on_report("P", rep, now=10 * t)
@@ -5563,8 +5689,14 @@ def test_slow_pc_handling():
     H = sp.App._health_hint
     check("diagnosis: decoder busy most of the time -> slower modes",
           "decoder itself is busy" in H(7.0, 7.5, 0.2, 10.0))
-    check("diagnosis: SARA FM barely used the CPU -> other programs / Windows",
-          "other programs or Windows" in H(0.5, 1.0, 0.2, 10.0))
+    # v0.9.102: and the advice fits the machine -- the first Pi in the field
+    # was told to close its antivirus and set a Windows power plan
+    want = ("other programs or Windows" if sys.platform.startswith("win")
+            else "Raspberry Pi")
+    check(f"diagnosis: SARA FM barely used the CPU -> what to close on this machine ({want})",
+          want in H(0.5, 1.0, 0.2, 10.0) and "Slow PC mode" in H(0.5, 1.0, 0.2, 10.0)
+          or sys.platform.startswith("win") and want in H(0.5, 1.0, 0.2, 10.0),
+          H(0.5, 1.0, 0.2, 10.0))
     check("diagnosis: the window froze -> send the report", "window itself froze" in H(0.5, 3.0, 2.5, 10.0))
     logged.clear()
     g2 = types.SimpleNamespace(engine=types.SimpleNamespace(take_audio_health=lambda: (0, 1.0),
@@ -6197,9 +6329,11 @@ def test_auto_clean_probe_to_qam16():
     check("16QAM at 23 dB with light FEC holds (down only below 20)", c.mode_for("D", now=31) == X)
     c2 = la.SpeedController(start=W)
     c2.new_connection("E", now=0)
+    # v0.9.182: 12% is about one repaired byte of twelve, which is spotless
+    # now; 30% is nearly four and is not.
     for t in (10, 20, 30, 50):
-        c2.on_report("E", R(W, 24, fec=12), now=t)
-    check("not spotless (FEC 12%): no try", c2.mode_for("E", now=51) == W)
+        c2.on_report("E", R(W, 24, fec=30), now=t)
+    check("not spotless (FEC 30%): no try", c2.mode_for("E", now=51) == W)
     c3 = la.SpeedController(start=W)
     c3.new_connection("F", now=0)
     for t in (10, 20, 30, 50):
@@ -7196,7 +7330,7 @@ def test_raspberry_pi_web_and_ptt():
     """v0.9.81: Raspberry Pi go-kits. The phone web page reads the window's
     state and runs its actions on the Tk thread; RTS / DTR finally get their
     serial port; a Pi GPIO pin can key the radio."""
-    import json, sys as _sys, types, urllib.request
+    import json, sys as _sys, types, urllib.request, urllib.error
     import sara_pingpong as sp
     import ptt as _ptt
     import web_ui
@@ -7293,6 +7427,43 @@ def test_raspberry_pi_web_and_ptt():
         conv = app.chat.convs.get("DV1UK") or []
         check("web page: SARA Chat message queued from the phone",
               any(e.get("text") == "hello from the phone" for e in conv))
+
+        # v0.9.127: recording the received audio, from the phone. Field
+        # (DW1IRF-5): pongs audible on the radio, nothing decoded, and no
+        # way to capture what the modem was hearing -- the desktop has had
+        # this on the Logs menu since v0.9.47, but a headless Pi has no menu.
+        check("v0.9.127: the page offers to record what the station hears",
+              b'id="b-record"' in page and "record" in web_ui.ACTIONS)
+        try:
+            urllib.request.urlopen(base + "/recording", timeout=5)
+            missing = False
+        except urllib.error.HTTPError as ex:
+            missing = ex.code == 404
+        check("...and says so plainly when there is no recording yet", missing)
+
+        import wave as _wave
+        recdir = _tempfile.mkdtemp()
+        recpath = os.path.join(recdir, "SARA-FM_rx_K6IRF_test.wav")
+        with _wave.open(recpath, "wb") as _w:
+            _w.setnchannels(1); _w.setsampwidth(2); _w.setframerate(48000)
+            _w.writeframes(np.zeros(4800, dtype=np.int16).tobytes())
+        ui._recording_path = recpath
+        with urllib.request.urlopen(base + "/recording", timeout=5) as r:
+            body, ctype = r.read(), r.headers.get("Content-Type")
+            disp = r.headers.get("Content-Disposition") or ""
+        check("...and hands the .wav over when there is one",
+              len(body) > 44 and ctype == "audio/wav" and "SARA-FM_rx_K6IRF_test.wav" in disp,
+              f"{ctype} {len(body)}B")
+        # recording needs the modem running: pressing it while stopped must
+        # say so rather than look like it worked
+        said = []
+        _log0 = app._log
+        app._log = lambda m: (said.append(m), _log0(m))[1] if callable(_log0) else said.append(m)
+        post({"action": "record", "args": {"seconds": 10}})
+        pump()
+        app._log = _log0
+        check("...and asks for Start first when the modem is stopped",
+              any("Start" in str(m) for m in said), str(said[-1:]))
         # no devices chosen -> a dialog, shown on the page. (Cleared on purpose:
         # on a PC with sound cards the first one is picked at startup, and Start
         # would really open it -- Windows build PC, 0.9.81.)
@@ -7897,6 +8068,753 @@ def test_new_version_notice():
             pass
 
 
+def test_transmit_audio_never_pauses():
+    """v0.9.98, field (v0.9.97, gateway DX1PAR on a Wyse 3040): preparing the
+    next 16QAM Wide C frame took longer than the 0.2 s gap tone already
+    handed to the sound card, so the audio stopped for 0.1-0.2 s before every
+    frame of a burst (carrier up, nothing on it). DW1IRF's carrier sense saw
+    the 'end' of the transmission in mid-window, and 6 of 40 frames never
+    reached its decoder. The tone now carries on until the frame is ready,
+    and SARA FM counts any pause itself."""
+    import queue as _q
+    import time as _t
+    import types
+    from unittest.mock import MagicMock
+    import sara_pingpong as sp
+    SR = ofdm.SAMPLE_RATE
+
+    class Card:
+        """A sound card with 50 ms of buffer, in real time."""
+        def __init__(self):
+            self.end, self.holes, self.audio = None, [], []
+        def write(self, data, exception_on_underflow=False):
+            now = _t.perf_counter()
+            if self.end is not None and now > self.end:
+                self.holes.append(now - self.end)
+            self.end = max(self.end or now, now) + len(data) / 4 / SR
+            self.audio.append(np.frombuffer(data, dtype=np.float32).copy())
+            _t.sleep(max(0.0, self.end - _t.perf_counter() - 0.05))
+
+    def engine():
+        e = audio_io.AudioEngine.__new__(audio_io.AudioEngine)
+        e.tx_lead_ms, e.tx_tail_ms = 150, 50
+        e._rx_rms_ema = 0.0
+        e._tx_lock = threading.Lock()
+        e.ptt = MagicMock()
+        e.on_carrier_wait = e.on_tx_start = None
+        e.is_channel_busy = lambda: False
+        e.tx_stream = Card()
+        e._tx_queue = _q.Queue()
+        return e
+    marker = np.full(int(0.1 * SR), 0.5, dtype=np.float32)
+    real_encode, real_jit = ofdm.frame_encode, audio_io.CSMA_JITTER_MAX_S
+
+    def slow_encode(payload, modulation=0, **kw):
+        _t.sleep(0.35)                       # a Wyse 3040 with the decoder busy
+        return marker.copy()
+    ofdm.frame_encode = slow_encode
+    audio_io.CSMA_JITTER_MAX_S = 0.0
+    try:
+        e = engine()
+        sent = []
+        for i in range(3):
+            e._tx_queue.put((bytes([i]) * 40, ofdm.MOD_QAM16_WIDE_C, 0.8, lambda p, m: sent.append(p[0]), None))
+        e._send_burst(e._tx_queue.get())
+        card = e.tx_stream
+        y = np.concatenate(card.audio)
+        is_frame = np.abs(y - 0.4) < 1e-6
+        starts = [i for i in np.flatnonzero(is_frame) if i == 0 or not is_frame[i - 1]]
+        check("slow PC, 3 frames in one burst: all sent in order, the sound card never ran out of audio",
+              sent == [0, 1, 2] and len(starts) == 3 and not card.holes,
+              f"sent {sent}, frames {len(starts)}, holes {[round(h, 3) for h in card.holes]}")
+        lead = y[:starts[0]]
+        gap = y[starts[0] + len(marker):starts[1]]
+        check(f"...the lead-in tone ran on until the frame was ready ({len(lead) / SR:.2f}s, set to 0.15), "
+              f"as did the gap tone ({len(gap) / SR:.2f}s, normally {audio_io.BURST_GAP_S})",
+              0.33 <= len(lead) / SR <= 0.50 and 0.33 <= len(gap) / SR <= 0.50)
+        check("...as one unbroken tone (pieces join without a click)",
+              np.allclose(lead, audio_io.fill_tone(len(lead), 0.8), atol=1e-5)
+              and np.allclose(gap, audio_io.fill_tone(len(gap), 0.8), atol=1e-5))
+        check("...and nothing is counted as a pause", e.take_tx_dry() == (0, 0.0))
+
+        ofdm.frame_encode = lambda payload, modulation=0, **kw: marker.copy()      # a normal PC
+        e = engine()
+        e.tx_lead_ms = 600
+        for i in range(2):
+            e._tx_queue.put((bytes([i]) * 40, ofdm.MOD_QPSK_WIDE, 0.8, None, None))
+        e._send_burst(e._tx_queue.get())
+        y = np.concatenate(e.tx_stream.audio)
+        is_frame = np.abs(y - 0.4) < 1e-6
+        starts = [i for i in np.flatnonzero(is_frame) if i == 0 or not is_frame[i - 1]]
+        check("normal PC: lead-in and gap exactly as long as before (600 ms, 0.2 s)",
+              starts[0] == int(0.6 * SR) and starts[1] - starts[0] - len(marker) == int(audio_io.BURST_GAP_S * SR),
+              f"{starts[0] / SR:.3f}s, {(starts[1] - starts[0] - len(marker)) / SR:.3f}s")
+
+        def bad(payload, modulation=0, **kw):
+            raise ValueError("cannot encode")
+        ofdm.frame_encode = bad
+        e = engine()
+        e._tx_queue.put((b"x" * 10, ofdm.MOD_BPSK, 0.8, None, None))
+        try:
+            e._send_burst(e._tx_queue.get())
+            raised = False
+        except ValueError:
+            raised = True
+        check("a frame that cannot be prepared still stops the burst, and the PTT is released",
+              raised and e.ptt.ptt_off.called)
+    finally:
+        ofdm.frame_encode = real_encode
+        audio_io.CSMA_JITTER_MAX_S = real_jit
+
+    # SARA FM's own count of pauses (Windows rarely reports them)
+    e = engine()
+    e._key_up()
+    e._tx_write(np.zeros(int(0.1 * SR), dtype=np.float32).tobytes())
+    _t.sleep(0.3)                                  # 0.1 s of audio, next piece 0.3 s later
+    e._tx_write(np.zeros(int(0.1 * SR), dtype=np.float32).tobytes())
+    n, longest = e.take_tx_dry()
+    check(f"a piece that arrives after the sound card ran out is counted ({n}, {longest * 1000:.0f} ms)",
+          n == 1 and 0.15 <= longest <= 0.35 and e.take_tx_dry() == (0, 0.0))
+    logged = []
+    g = types.SimpleNamespace(engine=types.SimpleNamespace(take_audio_health=lambda: (0, 0.0),
+                                                           take_output_underruns=lambda: 0,
+                                                           take_tx_dry=lambda: (3, 0.17)),
+                              _log=logged.append, AUDIO_HEALTH_EVERY_S=10.0, AUDIO_BACKLOG_WARN_S=0.5)
+    sp.App._audio_health(g)
+    check("the log says so: transmit audio paused 3 time(s) (longest 170 ms)",
+          logged and "transmit audio paused 3 time(s) in mid-transmission (longest 170 ms)" in logged[0], str(logged))
+
+    # what the channel read in a gap inside another station's window
+    eng = audio_io.AudioEngine.__new__(audio_io.AudioEngine)
+    import collections
+    eng._clear_edges = collections.deque([[50.0, 10 ** (-58 / 20)]], maxlen=64)
+    eng.noise_floor_rms = 10 ** (-39 / 20)
+    eng._last_sara_level_db = -17.0
+    logged = []
+    a = types.SimpleNamespace(_log=logged.append)
+    sp.App._log_burst_gap(a, "DX1PAR-10", eng, 49.0, 51.0)
+    check("a gap inside a window is logged with its figures, and no verdict (v0.9.99)",
+          logged and "fell to -58 dBFS (its frames -17, this radio's idle noise -39)" in logged[0]
+          and "paused" not in logged[0] and "dropped" not in logged[0], str(logged))
+    sp.App._log_burst_gap(a, "DX1PAR-10", eng, 49.0, 51.0)
+    for _ in range(5):
+        sp.App._log_burst_gap(a, "DX1PAR-10", eng, 49.0, 51.0)
+    check("...logged three times a station at most", len(logged) == 3, str(len(logged)))
+
+
+def test_noise_floor_ignores_our_own_transmissions():
+    """v0.9.100, field (v0.9.99, DW1IRF): noise floor -36 dBFS while the idle
+    channel read -14, because the radio mutes its receiver while transmitting
+    and those seconds were the quietest the floor had seen."""
+    SR = ofdm.SAMPLE_RATE
+    rng = np.random.RandomState(7)
+    for keyed, after, expect in ((True, 0.0, "muted while we transmit"),
+                                 (False, 0.2, "moment just after we unkey"),
+                                 (False, 5.0, None)):
+        e = _os_engine()
+        e.dcd_mode = "sara"
+        e.spec_baseline_db = None
+        idle = (10 ** (-14 / 20) * rng.randn(3 * SR)).astype(np.float32)
+        for i in range(0, len(idle), audio_io.RX_BLOCK):     # 3 s of idle hiss
+            e._rx_block((np.clip(idle[i:i + audio_io.RX_BLOCK], -1, 1) * 32767).astype(np.int16).tobytes())
+        floor_idle = 20 * np.log10(e.noise_floor_rms)
+        e._ptt_keyed = keyed
+        e._last_tx_end = _time.time() - after
+        quiet = (10 ** (-60 / 20) * rng.randn(2 * SR)).astype(np.float32)   # receiver muted
+        for i in range(0, len(quiet), audio_io.RX_BLOCK):
+            e._rx_block((np.clip(quiet[i:i + audio_io.RX_BLOCK], -1, 1) * 32767).astype(np.int16).tobytes())
+        got = 20 * np.log10(e.noise_floor_rms)
+        if expect:
+            check(f"the noise floor does not learn from the {expect} "
+                  f"({got:.0f} dBFS, idle hiss {floor_idle:.0f})", abs(got - floor_idle) < 2.0,
+                  f"{got:.1f} vs {floor_idle:.1f}")
+            thr = 20 * np.log10(e.busy_threshold_rms())
+            check(f"...so an idle channel does not read busy (busy above {thr:.0f} dBFS, idle -14)",
+                  thr > -14 and not e.level_busy())
+        else:
+            check(f"a genuinely quiet channel long after our transmission still lowers it "
+                  f"({got:.0f} dBFS, was {floor_idle:.0f})", got < floor_idle - 10, f"{got:.1f}")
+
+
+def test_web_lamps_do_not_lag():
+    """v0.9.110, field (first Pi, DW1IRF-5): "the TX red indicator is slow
+    and is late when it TX". The page asked once a second; a transmission
+    can be over before the next ask."""
+    import types
+    import web_ui
+    import sara_pingpong as sp
+    ui = web_ui.WebUI.__new__(web_ui.WebUI)
+    check("a lamp that is on now reads on", ui._lamp_since("tx", True))
+    check("...and off when nothing happened", not ui._lamp_since("tx", False))
+    ui.note_lamp("tx")
+    check("a transmission between two asks is still shown", ui._lamp_since("tx", False))
+    check("...once -- it does not stay lit afterwards", not ui._lamp_since("tx", False))
+    ui.note_lamp("rx")
+    check("each lamp is remembered on its own",
+          not ui._lamp_since("tx", False) and ui._lamp_since("rx", False))
+
+    notes = []
+    a = types.SimpleNamespace(engine=types.SimpleNamespace(_ptt_keyed=True),
+                              tx_lamp=types.SimpleNamespace(set=lambda v: None),
+                              rx_lamp=types.SimpleNamespace(set=lambda v: None),
+                              web=types.SimpleNamespace(note_lamp=notes.append))
+    sp.App._update_lamps(a)
+    check("the modem tells the page the moment it keys", notes == ["tx"], str(notes))
+    a.engine._ptt_keyed = False
+    a.web = None
+    sp.App._update_lamps(a)
+    check("...and works the same with no web page open", True)
+
+    check("the page asks more often while the modem is running",
+          "S.running)?350:1200" in web_ui.PAGE)
+
+
+def test_web_rx_meter_peak_hold():
+    """v0.9.126, field (DW1IRF-5): "with actual sound from a Pong the rx
+    level doesn't move at all, only when a loud noise like the squelch down
+    does the rx level work". The page reads the needle at the instant it
+    polls -- every 350 ms at best -- and a received burst is shorter than
+    that gap, so real signals were invisible while continuous open-squelch
+    hiss always showed. The modem now keeps the last few seconds of levels
+    and the page draws the loudest."""
+    import types
+    import time as _t
+    import collections as _c
+    import web_ui
+    import sara_pingpong as sp
+
+    app = types.SimpleNamespace()
+    check("no history reads as no peak", web_ui._rx_peak(app) is None)
+    app._rx_recent = _c.deque()
+    check("an empty history reads as no peak", web_ui._rx_peak(app) is None)
+
+    now = _t.time()
+    for i in range(20):
+        app._rx_recent.append((now - 2.5 + i * 0.1, -55.0))
+    app._rx_recent.append((now - 0.4, -14.0))          # the pong
+    for i in range(3):
+        app._rx_recent.append((now - 0.3 + i * 0.1, -55.0))
+    check("a burst between two polls is still reported",
+          web_ui._rx_peak(app) == -14.0, str(web_ui._rx_peak(app)))
+
+    # and it must age out, or the meter would latch on one loud moment
+    a = types.SimpleNamespace(gauge=None, meter=None, engine=None)
+    a._rx_recent = _c.deque(maxlen=256)
+    a._rx_recent.append((_t.time() - 10.0, -5.0))
+    recent = a._rx_recent
+    cut = _t.time() - sp.App.RX_PEAK_HOLD_S
+    while recent and recent[0][0] < cut:
+        recent.popleft()
+    check("a peak older than the hold is dropped", web_ui._rx_peak(a) is None)
+
+    check("the hold is a few seconds, not a latch",
+          0.5 <= sp.App.RX_PEAK_HOLD_S <= 10.0, str(sp.App.RX_PEAK_HOLD_S))
+    check("the page draws the peak when it has one", "r.peak!=null" in web_ui.PAGE)
+    check("...and still says what the live level is", "now" in web_ui.PAGE)
+
+
+def test_web_level_sliders():
+    """v0.9.109, asked for on the first Pi: tuning levels meant opening
+    Setup, typing a number and saving. The desktop Ping window has had
+    sliders since v0.9.93; the phone page had none."""
+    import types
+    import web_ui
+    for t in ("s-tx", "s-rx", "lvFromState", "Save these levels"):
+        check(f"the Radio tab has {t}", t in web_ui.PAGE)
+    check("the action is allowed", "levels" in web_ui.ACTIONS)
+
+    class V:
+        def __init__(self):
+            self.v = ""
+        def set(self, x):
+            self.v = x
+        def get(self):
+            return self.v
+    saved = []
+    ui = web_ui.WebUI.__new__(web_ui.WebUI)
+    ui.app = types.SimpleNamespace(tx_level_var=V(), rx_gain_db_var=V(),
+                                   _save_settings=lambda: saved.append(1))
+    ui._do("levels", {"tx": "85", "rx": "12"})
+    check("moving a slider sets the level and saves it",
+          ui.app.tx_level_var.v == "85" and ui.app.rx_gain_db_var.v == "12" and saved)
+    ui._do("levels", {"tx": "900", "rx": "-99"})
+    check("...within the same range the desktop sliders use (5-100%, -20..+40 dB)",
+          ui.app.tx_level_var.v == "100" and ui.app.rx_gain_db_var.v == "-20")
+    ui._do("levels", {"tx": "not a number"})
+    check("...and nonsense leaves the level where it was", ui.app.tx_level_var.v == "100")
+    src = __import__("inspect").getsource(type(ui)._do)
+    check("the levels reach the running modem through the same traces the desktop uses, "
+          "so nothing restarts", "_apply_levels" in src)
+
+
+def test_kiss_port_waits_instead_of_giving_up():
+    """v0.9.108, field (first Pi, v0.9.107): saving a setting from the phone
+    page restarts the bridge, and the new one met the old one's port --
+    "[Errno 98] Address already in use". The bridge was then not running at
+    all, which on a headless station takes the radio off the air."""
+    import socket as _so
+    import threading as _th
+    import time as _t
+    # v0.9.143: the holder must hold the port on THIS platform. It used to
+    # set SO_REUSEADDR, which on Windows invites the very theft we are
+    # testing against -- so the bind under test succeeded at once, waited
+    # 0.0s, and both checks failed on the Windows build while passing on
+    # Linux. Hold it the same way the bridge itself does.
+    held = _so.socket()
+    bpq_bridge.hold_port_exclusively(held)
+    held.bind(("127.0.0.1", 0))
+    port = held.getsockname()[1]
+    held.listen(1)
+    br = bpq_bridge.BpqBridge(on_air_frame=lambda f: None)
+    _th.Timer(0.6, held.close).start()          # the old bridge lets go
+    t0 = _t.perf_counter()
+    br.start(port=port, host="127.0.0.1")
+    took = _t.perf_counter() - t0
+    check(f"a port held for a moment is waited for, not given up on ({took:.1f}s)",
+          0.4 < took < bpq_bridge.BIND_WAIT_S and br._server_sock is not None)
+    br.stop()
+
+    held = _so.socket()
+    bpq_bridge.hold_port_exclusively(held)
+    held.bind(("127.0.0.1", 0))
+    port = held.getsockname()[1]
+    held.listen(1)
+    real_wait, bpq_bridge.BIND_WAIT_S = bpq_bridge.BIND_WAIT_S, 0.3
+    try:
+        br = bpq_bridge.BpqBridge(on_air_frame=lambda f: None)
+        try:
+            br.start(port=port, host="127.0.0.1")
+            failed = False
+        except OSError:
+            failed = True
+    finally:
+        bpq_bridge.BIND_WAIT_S = real_wait
+        held.close()
+    check("a port that stays taken still reports the error, so the app can retry", failed)
+
+    # The option itself: on Windows SO_REUSEADDR lets another process TAKE a
+    # port already in use, so a listener must use SO_EXCLUSIVEADDRUSE there.
+    # This check is the only part of the fault visible on a Linux machine.
+    probe = _so.socket()
+    try:
+        bpq_bridge.hold_port_exclusively(probe)
+        if hasattr(_so, "SO_EXCLUSIVEADDRUSE"):
+            opt = probe.getsockopt(_so.SOL_SOCKET, _so.SO_EXCLUSIVEADDRUSE)
+            reuse = probe.getsockopt(_so.SOL_SOCKET, _so.SO_REUSEADDR)
+            check("on Windows the KISS port is claimed exclusively, not shared",
+                  opt != 0 and not reuse)
+        else:
+            check("on Linux the KISS port still sets SO_REUSEADDR (TIME_WAIT)",
+                  probe.getsockopt(_so.SOL_SOCKET, _so.SO_REUSEADDR) != 0)
+    finally:
+        probe.close()
+
+    import types
+    import sara_pingpong as sp
+    logged, after = [], []
+    g = types.SimpleNamespace(engine=object(), bridge=None, _log=logged.append,
+                              after=lambda ms, fn: after.append((ms, fn)),
+                              _bridge_retry=False)
+    g._start_bridge = lambda: (_ for _ in ()).throw(OSError("still in use"))
+    g._retry_bridge = lambda: sp.App._retry_bridge(g)
+    g._retry_bridge()
+    check("the retry is quiet when it fails again, and says so",
+          any("still not available" in m for m in logged), str(logged))
+
+
+def test_report_says_the_buffer_really_used():
+    """v0.9.107: off Windows the sound card's period is capped, so a report
+    header saying "large (Slow PC)" described a setting, not what happened."""
+    import types
+    import sara_pingpong as sp
+    for asked, got, want in ((True, 2048, "large (Slow PC), in use 2048 samples (43 ms)"),
+                             (True, 16384, "large (Slow PC), in use 16384 samples (341 ms)"),
+                             (False, 4096, "normal, in use 4096 samples (85 ms)"),
+                             (True, None, "large (Slow PC)")):
+        a = types.SimpleNamespace(slow_pc_var=types.SimpleNamespace(get=lambda v=asked: v),
+                                  engine=types.SimpleNamespace(rx_buffer_frames=got))
+        check(f"report header: {sp.App._buffer_summary(a)}", sp.App._buffer_summary(a) == want)
+    check("...and with no engine at all it still says something",
+          sp.App._buffer_summary(types.SimpleNamespace()) == "normal")
+
+
+def test_web_setup_has_the_kiss_settings():
+    """v0.9.107, asked for on the first Pi: "I don't see Allow network KISS
+    clients, nowhere in Pi yet." A headless station has no KISS client of
+    its own until LinBPQ is installed, so without these it cannot be used
+    from another machine at all -- and they were desktop-window only."""
+    import web_ui
+    for key, label in (("kiss_port", "KISS TCP port"),
+                       ("remote_kiss", "Allow KISS clients on other computers"),
+                       ("kiss_allow", "Allow from")):
+        check(f"the web Setup offers {key}",
+              key in web_ui.SETTINGS and f"'{key}'" in web_ui.PAGE and label in web_ui.PAGE)
+    check("...and they reach the same variables the desktop window uses",
+          web_ui.SETTINGS["kiss_port"][0] == "kiss_port_var"
+          and web_ui.SETTINGS["remote_kiss"][0] == "remote_kiss_var"
+          and web_ui.SETTINGS["kiss_allow"][0] == "kiss_allow_var")
+
+
+def test_report_from_the_web_page():
+    """v0.9.106: a Raspberry Pi has no Desktop to save a station report to
+    and nobody at the screen to answer a dialog, so the phone page asks for
+    one and downloads it."""
+    import types
+    import web_ui
+    import sara_pingpong as sp
+    check("the page has a Save report button in the Log tab, and a link to fetch it",
+          'id="b-report"' in web_ui.PAGE and "'save_report'" in web_ui.PAGE
+          and 'href="/report"' in web_ui.PAGE)
+    check("the action is allowed", "save_report" in web_ui.ACTIONS)
+
+    written = []
+    ui = web_ui.WebUI.__new__(web_ui.WebUI)
+    ui.app = types.SimpleNamespace(
+        write_report=lambda out_dir: written.append(out_dir) or os.path.join(out_dir, "r.txt"),
+        _log=lambda m: written.append(m))
+    ui._do("save_report", {})
+    check("asking for a report writes it beside the logs, not on a Desktop that isn't there",
+          ui._report_path.endswith("r.txt") and written[0].endswith("logs"), str(written))
+
+    def boom(out_dir):
+        raise OSError("disk full")
+    ui.app = types.SimpleNamespace(write_report=boom, _log=lambda m: written.append(m))
+    ui._do("save_report", {})
+    check("a report that cannot be written says so in the log and leaves nothing to download",
+          ui._report_path is None and any("disk full" in str(m) for m in written), str(written))
+
+
+def test_sound_card_period_capped_off_windows():
+    """v0.9.105, measured on the first Raspberry Pi (CM108, 20 s per row):
+    at a 341 ms period it received 15 s of every 20; at 43 ms, all of it.
+    ALSA hands the period to the USB driver, and a long one loses audio."""
+    import inspect
+    from unittest.mock import MagicMock, patch
+    for frames, want in ((audio_io.RX_BUFFER_FRAMES_LARGE, audio_io.MAX_PERIOD_FRAMES_UNIX),
+                         (audio_io.RX_BUFFER_FRAMES, min(audio_io.RX_BUFFER_FRAMES,
+                                                         audio_io.MAX_PERIOD_FRAMES_UNIX)),
+                         (512, 512)):
+        with patch.object(audio_io, "pyaudio", MagicMock()), \
+             patch.object(audio_io, "PTTController", MagicMock()):
+            e = audio_io.AudioEngine(1, 1, rx_buffer_frames=frames)
+        expect = frames if sys.platform.startswith("win") else want
+        check(f"a {frames}-sample request becomes {expect} on this system",
+              e.rx_buffer_frames == expect, str(e.rx_buffer_frames))
+    src = inspect.getsource(audio_io.AudioEngine.__init__)
+    check("the cap is in the engine, so every way of starting it gets the same period",
+          "MAX_PERIOD_FRAMES_UNIX" in src and "sys.platform" in src)
+    check("...and it is only Windows that keeps the long period",
+          audio_io.MAX_PERIOD_FRAMES_UNIX < audio_io.RX_BUFFER_FRAMES_LARGE)
+
+
+def test_transmit_survives_a_closed_stream():
+    """v0.9.103, field (v0.9.102, first Raspberry Pi, DW1IRF-5): one Tune or
+    Ping worked after each Start, then every transmission failed with
+    "[Errno -9988] Stream closed". PyAudio's write_stream() closes the stream
+    before raising -- including on an underflow, when asked to report one,
+    which SARA FM did ask for. See AudioEngine._tx_write."""
+    import inspect
+    import types
+    import sara_pingpong as sp
+    src = inspect.getsource(audio_io.AudioEngine._tx_write)
+    check("PyAudio is no longer asked to raise on underflow (it closes the stream when it does)",
+          "exception_on_underflow" not in src.split('"""')[-1])
+
+    class Card:
+        """A sound card whose stream PyAudio closes after `dies_after` writes."""
+        def __init__(self, dies_after):
+            self.dies_after, self.wrote, self.opened = dies_after, [], 1
+        def write(self, data):
+            if len(self.wrote) >= self.dies_after:
+                raise OSError(-9988, "Stream closed")
+            self.wrote.append(len(data))
+        def close(self): pass
+
+    def engine(dies_after):
+        e = audio_io.AudioEngine.__new__(audio_io.AudioEngine)
+        e.output_device = 1
+        e.tx_stream = Card(dies_after)
+        e.pa = types.SimpleNamespace(open=lambda **kw: Card(99))
+        return e
+    e = engine(1)
+    e._tx_write(b"a" * 400)                       # the write that kills the stream
+    e._tx_write(b"b" * 400)
+    e._tx_write(b"c" * 400)
+    check("a stream closed under us is opened again and the audio still goes out",
+          e.take_tx_reopens() == 1 and e.tx_stream.wrote == [400, 400], str(e.tx_stream.wrote))
+    check("...and counted once, then cleared", e.take_tx_reopens() == 0)
+
+    e = engine(0)
+    e.pa = types.SimpleNamespace(open=lambda **kw: Card(0))      # reopening doesn't help
+    try:
+        e._tx_write(b"a" * 400); failed = ""
+    except OSError as err:
+        failed = str(err)
+    check(f"a sound card that is really gone still raises, once ({failed})",
+          "Stream closed" in failed and e.take_tx_reopens() == 1, failed)
+
+    e = engine(9)
+    try:
+        e.tx_stream.write = lambda data: (_ for _ in ()).throw(ValueError("bad argument"))
+        e._tx_write(b"a" * 400); failed = ""
+    except ValueError as err:
+        failed = str(err)
+    check("a fault that is not the stream's is raised at once, with no reopening",
+          failed == "bad argument" and e.take_tx_reopens() == 0, failed)
+
+    logged = []
+    g = types.SimpleNamespace(engine=types.SimpleNamespace(
+        take_audio_health=lambda: (0, 0.0), take_output_underruns=lambda: 0,
+        take_backlog_dropped=lambda: 0.0, take_tx_dry=lambda: (0, 0.0),
+        take_tx_reopens=lambda: 2, take_dropout_stats=lambda: {}),
+        _log=logged.append, AUDIO_HEALTH_EVERY_S=10.0, AUDIO_BACKLOG_WARN_S=0.5)
+    sp.App._audio_health(g)
+    check("the log says the output was reopened, and what it cost",
+          logged and "output died and was opened again 2 time(s)" in logged[0]
+          and "cutting short what was being sent" in logged[0], str(logged))
+
+
+def test_cm108_report_length():
+    """v0.9.102, field (first Raspberry Pi, DW1IRF): every key-up failed with
+    "HID write returned -1" while the interface opened and answered. hidapi
+    built with the libusb back end -- what "pip install hidapi" gives on
+    Linux -- sends the report as a control transfer of exactly the length
+    given, and a CM108 stalls on anything but 5 bytes. Windows and the hidraw
+    back end ignore the extra three, which is why 8 worked everywhere."""
+    import ptt as _ptt
+
+    class Dev:
+        """A CM108 that accepts only reports of `takes` bytes."""
+        def __init__(self, takes, raises=False):
+            self.takes, self.raises, self.wrote = takes, raises, []
+        def write(self, data):
+            if len(data) == self.takes:
+                self.wrote.append(bytes(data))
+                return len(data)
+            if self.raises:
+                raise OSError("write error")
+            return -1
+        def set_nonblocking(self, n): pass
+        def close(self): pass
+
+    for takes, raises in ((8, False), (5, False), (5, True), (4, False)):
+        _ptt.take_ptt_notes()
+        p = _ptt.CM108PTT.__new__(_ptt.CM108PTT)
+        p._path = p._opened_path = b"1-1.4:1.3"
+        p._gpio_pin, p._keyed, p._report_len = _ptt.CM108_GPIO_PIN, False, None
+        p._dev = Dev(takes, raises)
+        p.ptt_on()
+        p.ptt_off()
+        wrote = p._dev.wrote
+        pin = _ptt.CM108_GPIO_PIN
+        check(f"an interface that takes only {takes}-byte reports is keyed and released"
+              + (" (its write raises rather than returning -1)" if raises else ""),
+              len(wrote) == 2 and wrote[0] == bytes([0, 0, pin, pin, 0, 0, 0, 0])[:takes]
+              and wrote[1] == bytes([0, 0, 0, pin, 0, 0, 0, 0])[:takes], str(wrote))
+        check(f"...the length is remembered, so later keying writes {takes} bytes once",
+              p._report_len == takes and len(p._dev.wrote) == 2)
+        note = _ptt.take_ptt_notes()
+        if takes == 8:
+            check("...and the usual 8-byte interface says nothing in the log", not note, str(note))
+        else:
+            check(f"...and the log says so once ({note[0][:60] if note else ''}...)",
+                  len(note) == 1 and f"{takes}-byte PTT report" in note[0], str(note))
+
+    p = _ptt.CM108PTT.__new__(_ptt.CM108PTT)
+    p._path = p._opened_path = b"x"
+    p._gpio_pin, p._keyed, p._report_len = _ptt.CM108_GPIO_PIN, False, None
+    p._dev = Dev(99)
+    p._reopen = lambda: setattr(p, "_dev", Dev(99))     # as the real one does
+    try:
+        p.ptt_on(); failed = ""
+    except Exception as e:
+        failed = str(e)
+    check(f"an interface that takes none of them still fails loudly ({failed[:48]}...)",
+          "CM108 PTT ON failed" in failed and "returned -1" in failed, failed)
+
+
+def test_pi_device_and_errors():
+    """v0.9.101, field (v0.9.100, first Raspberry Pi): a device chosen on the
+    web page before pressing 'Find devices' was saved as a bare name and
+    could never be opened again, and every failure in start() was reported
+    as "Audio error: open failed" -- including hidapi refusing the CM108."""
+    import sara_pingpong as sp
+    from unittest.mock import MagicMock, patch
+    devices = [(0, "bcm2835 Headphones: - (hw:0,0)", 0, 8, 44100),
+               (1, "USB PnP Sound Device: Audio (hw:3,0)", 1, 2, 44100),
+               (3, "default", 0, 128, 44100)]
+    with patch.object(sp, "list_devices", lambda *a, **k: devices):
+        idx = sp.App._device_index
+        check("the usual entry, with the device number in front",
+              idx("1: USB PnP Sound Device: Audio (hw:3,0)", True) == 1)
+        check("a Linux name saved without the number is found by name "
+              "(its own colons and all)",
+              idx("USB PnP Sound Device: Audio (hw:3,0)", True) == 1
+              and idx("USB PnP Sound Device: Audio (hw:3,0)", False) == 1)
+        check("a name that cannot record is not offered as an input",
+              idx("bcm2835 Headphones: - (hw:0,0)", True) is None
+              and idx("bcm2835 Headphones: - (hw:0,0)", False) == 0)
+        check("nothing chosen, or a device no longer present",
+              idx("", True) is None and idx("USB Audio Device", True) is None)
+
+    def engine(fail):
+        e = audio_io.AudioEngine.__new__(audio_io.AudioEngine)
+        e.input_device, e.output_device = 1, 1
+        e.rx_buffer_frames = audio_io.RX_BUFFER_FRAMES
+        e.ptt = MagicMock()
+        e.ptt.method = "CM108"
+        e.pa = MagicMock()
+        e.pa.get_device_info_by_index.return_value = {"name": "USB PnP Sound Device: Audio (hw:3,0)"}
+        if fail == "ptt":
+            e.ptt.open.side_effect = OSError("open failed")
+        else:
+            e.pa.open.side_effect = OSError("[Errno -9997] Invalid sample rate")
+        return e
+    try:
+        engine("ptt").start()
+        msg = ""
+    except Exception as e:
+        msg = str(e)
+    check(f"a PTT that will not open says so, not 'Audio error' ({msg.splitlines()[0]})",
+          msg.startswith("PTT (CM108): open failed"), msg)
+    check("...and on Linux, what hidapi's 'open failed' nearly always means",
+          ("permission" in msg) != sys.platform.startswith("win"), msg)
+    try:
+        engine("audio").start()
+        msg = ""
+    except Exception as e:
+        msg = str(e)
+    check(f"a sound card that will not open names the device ({msg})",
+          msg.startswith("Input sound device 1 (USB PnP Sound Device: Audio (hw:3,0)):")
+          and "Invalid sample rate" in msg, msg)
+
+
+def test_sound_card_callback_only_takes_audio():
+    """v0.9.99, field (v0.9.98, DX1PAR, Wyse 3040): 'sound card input lost
+    1 time ... slowest hand-over 344 ms ... taking the audio from the sound
+    card was slow inside SARA FM'. The callback now only queues the audio."""
+    import queue as _q
+    import time as _t
+    e = _os_engine()
+    e._in_q = _q.Queue()
+    e.rx_buffer_frames = audio_io.RX_BUFFER_FRAMES_LARGE
+    seen = []
+    real = e._rx_block
+    e._rx_block = lambda data, t=None: (_t.sleep(0.02), seen.append(t), real(data, t))[-1]
+    th = threading.Thread(target=e._in_worker, daemon=True)
+    th.start()
+    pcm = np.zeros(audio_io.RX_BUFFER_FRAMES_LARGE, dtype=np.int16).tobytes()
+    t0 = _t.perf_counter()
+    for _ in range(3):
+        e._rx_callback(pcm, audio_io.RX_BUFFER_FRAMES_LARGE, None, 0)
+    took = _t.perf_counter() - t0
+    e._in_q.put(None)
+    th.join(5)
+    n = 3 * audio_io.RX_BUFFER_FRAMES_LARGE // audio_io.RX_BLOCK
+    check(f"3 large deliveries with slow level work ({n} blocks x 20 ms): the callback returned in "
+          f"{took * 1000:.0f} ms, every block still processed",
+          took < 0.2 and len(seen) == n and seen[:16] == sorted(seen[:16]), f"{len(seen)} blocks")
+    d = e.take_dropout_stats()
+    check(f"...and the report says how far carrier sense ran behind ({d['level_lag']:.2f}s)",
+          d["level_lag"] > 0.5 and d["callback_time"] < 0.1
+          and "carrier sense ran up to" in __import__("sara_pingpong").App._dropout_text(d))
+
+
+def test_turnaround_and_dropout_figures():
+    """v0.9.97: (1) answer as soon as a one-burst window ends -- the 1.2 s wait
+    of v0.9.88 is only for stations that unkey between frames; (2) figures
+    that say where a sound-card dropout came from."""
+    import time as _t, collections, audio_io, bpq_bridge, sara_pingpong as sp
+    app = sp.App()
+    logs = []
+    try:
+        app._log = lambda m: logs.append(m)
+        G, C = "DW1IRF-10", "DX1FLR"
+        i_frame = _ax25_frame(G, C, [], control=0x02 | (3 << 5), info=b"x" * 40)   # I, no poll
+        ack = bpq_bridge.pack_batch([_ax25_frame(C, G, [], control=0x01 | (5 << 5), pid=False)])
+
+        class Eng:
+            edges = []
+            def clear_edges_between(self, t0, t1):
+                return sum(1 for e in self.edges if t0 < e < t1)
+        app.engine = Eng()
+        t0 = _t.time()
+        app._note_peer_burst([i_frame], t0)
+        check("first frames of a station: still waits for a real end of its window (as v0.9.88)",
+              app._min_clear_s(ack) == audio_io.DIGI_MIN_CLEAR_S)
+        app._note_peer_burst([i_frame], t0 + 1.7)
+        app._note_peer_burst([i_frame], t0 + 3.4)
+        check("carrier held between its frames, twice: its window ends when the carrier drops -> no extra wait",
+              app._peer_keys_whole_window("DX1FLR") and not app._peer_mid_window()
+              and app._min_clear_s(ack) == 0.0)
+        # v0.9.99, field (v0.9.98, DX1PAR <- DW1IRF): a window ends without a
+        # poll bit, this station acknowledges, the next window starts within
+        # 6 s -- that is a new window, not "a gap inside a window"
+        Eng.edges = [t0 + 4.4]
+        app.engine._last_tx_end = t0 + 4.3          # our own acknowledgment went out in between
+        app._note_peer_burst([i_frame], t0 + 5.9)
+        check("our own transmission between two of its frames: not 'unkeyed inside a window'",
+              app._peer_keys_whole_window("DX1FLR") and app._min_clear_s(ack) == 0.0
+              and not any("unkeyed" in m for m in logs), str(logs))
+        app.engine._last_tx_end = 0.0
+        app._note_peer_burst([i_frame], t0 + 3.4)   # (back to the frame before, for the case below)
+        Eng.edges = [t0 + 4.0]                      # unkeyed 0.6 s after the last frame, then a new frame
+        app._note_peer_burst([i_frame], t0 + 6.9)
+        check("an unkeyed gap inside a window: the wait is back (and logged)",
+              app._min_clear_s(ack) == audio_io.DIGI_MIN_CLEAR_S
+              and any("unkeyed between two frames" in m for m in logs))
+        app._note_peer_burst([i_frame], t0 + 8.6); app._note_peer_burst([i_frame], t0 + 10.3)
+        check("...and stays for 10 minutes even if the next frames are keyed together",
+              app._min_clear_s(ack) == audio_io.DIGI_MIN_CLEAR_S)
+        other = _ax25_frame(G, "DU3FS", [], control=0x02, info=b"y")
+        app._note_peer_burst([other], t0 + 12.0)
+        check("each station is judged on its own keying", app._min_clear_s(ack) == audio_io.DIGI_MIN_CLEAR_S)
+        txt = sp.App._dropout_text({"callback_gap": 0.71, "callback_time": 0.004, "callback_period": 0.341,
+                                    "thread_stall": 0.012, "decode_time": 0.8})
+        check("dropout figures: late delivery with SARA FM ready points at Windows / the driver",
+              "longest gap 0.71s (normal 0.34s)" in txt and "Windows or the sound driver" in txt, txt)
+        txt = sp.App._dropout_text({"callback_gap": 0.71, "callback_time": 0.30, "callback_period": 0.341,
+                                    "thread_stall": 0.3, "decode_time": 0.8})
+        check("...a slow hand-over points at SARA FM itself", "slow inside SARA FM" in txt, txt)
+        app.engine = None
+    finally:
+        try:
+            app.destroy()
+        except Exception:
+            pass
+    # engine side: block times, busy -> clear moments, callback figures
+    class _NoSound:
+        def terminate(self):
+            pass
+    real = audio_io.pyaudio.PyAudio
+    audio_io.pyaudio.PyAudio = _NoSound
+    try:
+        eng = audio_io.AudioEngine(0, 0, rx_buffer_frames=audio_io.RX_BUFFER_FRAMES_LARGE)
+    finally:
+        audio_io.pyaudio.PyAudio = real
+    seq = iter([True, True, False, False, True, False])
+    eng.is_channel_busy = lambda: next(seq)
+    eng._rx_async = False
+    eng._decode_samples = lambda s: None
+    blk = (np.zeros(audio_io.RX_BLOCK, dtype=np.int16)).tobytes()
+    for k in range(6):
+        eng._rx_block(blk, 100.0 + k)
+    check("engine notes each busy -> clear moment with the audio's own time",
+          [t for t, _ in eng._clear_edges] == [102.0, 105.0] and eng.clear_edges_between(101.5, 104.0) == 1
+          and eng.clear_edges_between(105.5, 110) == 0, list(eng._clear_edges))
+    eng.is_channel_busy = lambda: False
+    eng._rx_callback(blk * 4, audio_io.RX_BLOCK * 4, {}, 0)
+    _t.sleep(0.05)
+    eng._rx_callback(blk * 4, audio_io.RX_BLOCK * 4, {}, 0)
+    d = eng.take_dropout_stats()
+    check("engine measures the gap between sound card deliveries and its own hand-over time",
+          0.04 < d["callback_gap"] < 0.5 and 0 < d["callback_time"] < 0.2
+          and abs(d["callback_period"] - eng.rx_buffer_frames / 48000) < 1e-6
+          and eng.take_dropout_stats()["callback_gap"] == 0.0, d)
+    f = ofdm.DecodedFrame(b"x", 1.0)
+    check("decoded frames can carry when the sound card delivered them", f.rx_time is None)
+
+
 def test_slow_pc_buffer_and_kiss_takeover():
     """v0.9.83 (DV1OTT / DU3FS field test, 0.9.79): a slow PC can ask for a
     larger sound-card buffer; a second program taking over the KISS port is
@@ -7917,9 +8835,17 @@ def test_slow_pc_buffer_and_kiss_takeover():
         eng_n = audio_io.AudioEngine(0, 0)
     finally:
         audio_io.pyaudio.PyAudio = _real_pa
-    check("slow PC: engine takes a 4x larger input buffer when asked (default unchanged)",
-          eng.rx_buffer_frames == 4 * audio_io.RX_BUFFER_FRAMES == audio_io.RX_BUFFER_FRAMES_LARGE
-          and eng_n.rx_buffer_frames == audio_io.RX_BUFFER_FRAMES)
+    # v0.9.105: ...on Windows. Off it the sound card's period is capped --
+    # a long one loses audio on a USB interface (see
+    # test_sound_card_period_capped_off_windows), and the slack this setting
+    # is for is in SARA FM's own queues anyway.
+    cap = (lambda n: n) if sys.platform.startswith("win") else (
+        lambda n: min(n, audio_io.MAX_PERIOD_FRAMES_UNIX))
+    check(f"slow PC: engine takes a larger input buffer when asked, up to what this system "
+          f"allows ({eng.rx_buffer_frames}; default {eng_n.rx_buffer_frames})",
+          eng.rx_buffer_frames == cap(audio_io.RX_BUFFER_FRAMES_LARGE)
+          and eng_n.rx_buffer_frames == cap(audio_io.RX_BUFFER_FRAMES)
+          and audio_io.RX_BUFFER_FRAMES_LARGE == 4 * audio_io.RX_BUFFER_FRAMES)
     for e in (eng, eng_n):
         try:
             e.pa.terminate()
@@ -7983,7 +8909,238 @@ def test_slow_pc_buffer_and_kiss_takeover():
         br.stop()
 
 
+def test_web_target_can_be_typed():
+    """v0.9.111, field (DW1IRF-5): the phone page offered only the saved
+    stations in a dropdown, so a station not on the list could not be
+    pinged at all without opening the desktop window."""
+    import types
+    import web_ui
+    check("the target is a text box, not a fixed list",
+          'type="text" id="target"' in web_ui.PAGE)
+    check("...with every saved station in a dropdown beside it",
+          '<select id="target-saved">' in web_ui.PAGE)
+    check("...and not a datalist, which hides suggestions that do not match "
+          "what is already typed", "targetlist" not in web_ui.PAGE)
+
+    class V:
+        def __init__(self, v=""):
+            self.v = v
+        def set(self, x):
+            self.v = x
+        def get(self):
+            return self.v
+    seen = []
+    ui = web_ui.WebUI.__new__(web_ui.WebUI)
+    ui.app = types.SimpleNamespace(target_var=V(), _on_target_selected=lambda: seen.append("sel"),
+                                   _save_settings=lambda: seen.append("save"))
+    ui._do("target", {"call": "dx1cw-7"})
+    check("a typed callsign is accepted and kept in upper case",
+          ui.app.target_var.v == "DX1CW-7" and "save" in seen)
+
+
+def test_web_ping_picture():
+    """v0.9.111, field (DW1IRF-5): the Ping window's picture existed only on
+    the desktop. A Pi station has no screen, so the phone page showed numbers
+    and no picture at all."""
+    import types
+    import web_ui
+    for t in ("pingsvg", "drawPing", "pingadvice"):
+        check(f"the Radio tab draws the ping picture ({t})", t in web_ui.PAGE)
+
+    ui = web_ui.WebUI.__new__(web_ui.WebUI)
+    ui.app = types.SimpleNamespace()
+    idle = ui._ping_snapshot()
+    check("before any ping there is still something to draw", idle.get("state") == "idle")
+
+    ui.app = types.SimpleNamespace(ping_state={
+        "state": "ok", "seq": 7, "local": "DW1IRF-5", "remote": "DX1FLR",
+        "you": (18.4, -21.0), "they": (12.0, -30.0), "carriers": (16.1, 9.4),
+        "rtt": 1.28, "advice": ["-> Link looks good."], "t": 1.0})
+    s = ui._ping_snapshot()
+    check("a reply is reported as such", s["state"] == "ok" and s["remote"] == "DX1FLR")
+    check("both directions are carried", s["you"] == [18.4, -21.0] and s["they"] == [12.0, -30.0])
+    check("the round trip comes through", s["rtt"] == 1.3)
+    b = s["boxes"]
+    check("there are three boxes per side, as on the desktop",
+          len(b["you"]) == 3 and len(b["they"]) == 3)
+    check("the near side shows S/N, Level and Data",
+          [x["label"] for x in b["you"]] == ["S/N", "Level", "Data"])
+    check("the far side shows what they report, not what we measure",
+          [x["label"] for x in b["they"]] == ["S/N", "Input", "Data"])
+    import tuning
+    check("the colours are tuning.py's, so the picture agrees with the desktop",
+          b["you"][0]["fill"] == tuning.snr_colors(18.4)[0]
+          and b["they"][1]["fill"] == tuning.raw_input_colors(-30.0)[0])
+    check("a good link is not painted as a bad one", b["you"][0]["fill"] != "#d64545")
+
+    ui.app.ping_state = dict(ui.app.ping_state, they=None, carriers=(16.1, None))
+    s = ui._ping_snapshot()
+    check("a station running an older SARA-PP is marked, not shown as silent",
+          s["no_report"] and s["state"] == "ok")
+
+    ui.app.ping_state = {"state": "timeout", "seq": 8, "local": "A", "remote": "B",
+                         "you": None, "they": None, "carriers": [None, None],
+                         "rtt": None, "advice": [], "t": 2.0}
+    s = ui._ping_snapshot()
+    check("a timeout is drawn as a broken link, with no stale figures",
+          s["state"] == "timeout" and s["you"] is None
+          and s["boxes"]["you"][0]["value"] == "--")
+
+
+def test_ping_picture_is_kept_without_a_window():
+    """v0.9.111: the figures used to be worked out only when the desktop Ping
+    window was open. On a headless Pi that meant the phone page could never
+    show a result."""
+    import inspect
+    import sara_pingpong
+    src = inspect.getsource(sara_pingpong.App._on_message) if hasattr(
+        sara_pingpong.App, "_on_message") else ""
+    if not src:                                   # name differs: search the file
+        src = open(sara_pingpong.__file__, encoding="utf-8").read()
+    i_rec = src.find("_ping_rec(state=\"ok\"")
+    i_win = src.find("if w is not None and msg.seq == self._ping_win_seq")
+    check("the result is recorded whether or not a window is open", i_rec > 0)
+    check("...and the figures are worked out before the window is consulted",
+          0 < src.find("carriers = (link_adapt.carrier_snr_db(frame)") < i_win)
+
+    app = sara_pingpong.App.__new__(sara_pingpong.App)
+    app.ping_state = {"state": "idle", "seq": None}
+    app._ping_rec(state="pinging", seq=3, remote="DX1PAR")
+    check("recording works with no window at all",
+          app.ping_state["state"] == "pinging" and app.ping_state["seq"] == 3)
+    check("...and is timestamped", app.ping_state.get("t", 0) > 0)
+
+
+def test_report_says_which_machine():
+    """v0.9.112, asked after the first Pi: one build runs on Windows and on a
+    Raspberry Pi, so a station report that doesn't say which wastes the first
+    question every time a report comes in."""
+    import sara_pingpong
+    s = sara_pingpong.App._system_summary()
+    check("the report can name the machine", isinstance(s, str) and len(s) > 3)
+    check("...with the Python behind it", "Python" in s)
+    src = __import__("inspect").getsource(sara_pingpong.App._station_info)
+    check("and the station report carries it", "_system_summary" in src)
+    check("...on its own line, under the version", src.index("System:") < src.index("Saved:"))
+
+
+def test_rx_meter_shows_the_live_level():
+    """v0.9.113, field (DW1IRF-5): "our RX level actually does not say any dB
+    result". The caption reports the last *decoded* frame, so while nothing
+    decodes there is no number -- and that is exactly when the levels are
+    being set. A clipped input decodes nothing, so the station was flying
+    blind at the moment it most needed a reading."""
+    import web_ui
+    # v0.9.126: the caption is built in two pieces now -- "-14 dBFS peak
+    # (-55 now)" when the peak hold and the live value differ, "-14 dBFS
+    # now" when they agree -- so both endings are checked rather than one
+    # literal string. The guarantee is unchanged: a number is always shown,
+    # whether or not anything has decoded.
+    check("the page prints the live input level, not only the last frame",
+          "' dBFS'" in web_ui.PAGE and "' now'" in web_ui.PAGE)
+    check("...and says so when the number is a held peak",
+          "peak (" in web_ui.PAGE)
+    check("...and marks a clipping input", "#ff6b5e" in web_ui.PAGE)
+    check("the live value is sent with the meter", '"v": rx_v' in
+          __import__("inspect").getsource(web_ui.WebUI.snapshot))
+    check("...and the peak beside it", '"peak": _rx_peak(a)' in
+          __import__("inspect").getsource(web_ui.WebUI.snapshot))
+
+
+def test_pinging_remembers_the_station():
+    """v0.9.114, field (DW1IRF-5): "it does save it but when I save another
+    callsign the one saved before it disappears from the dropdown". It was
+    never saved at all -- the old dropdown prepended the current target so an
+    unsaved station looked listed until the next callsign replaced it."""
+    import sara_pingpong
+
+    class V:
+        def __init__(self, v=""):
+            self.v = v
+        def get(self):
+            return self.v
+        def set(self, x):
+            self.v = x
+    app = sara_pingpong.App.__new__(sara_pingpong.App)
+    app.targets = [["DV1UK", "", None]]
+    app._log = lambda *a, **k: None
+    app._refresh_target_list = lambda: None
+    app._save_settings = lambda: None
+    app.target_var = V()
+
+    check("pinging a new station adds it", sara_pingpong.App._remember_target(app, "DX1CW-7"))
+    check("...and it stays in the list", any(t[0] == "DX1CW-7" for t in app.targets))
+    check("pinging a second one does not displace the first",
+          sara_pingpong.App._remember_target(app, "DW3TDJ")
+          and [t[0] for t in app.targets] == ["DV1UK", "DW3TDJ", "DX1CW-7"])
+    check("a station already listed is not added twice",
+          sara_pingpong.App._remember_target(app, "DV1UK") is False
+          and len(app.targets) == 3)
+    check("it is remembered with no levels until Save or Auto-Tune",
+          sara_pingpong.App._find_target(app, "DX1CW-7")[2] is None)
+    for bad in ("", "   ", "*"):
+        check(f"{bad!r} is not remembered as a station",
+              sara_pingpong.App._remember_target(app, bad) is False)
+    src = __import__("inspect").getsource(sara_pingpong.App._send_ping)
+    check("every ping goes through it", "_remember_target" in src)
+
+
+def test_web_buttons_show_the_press():
+    """v0.9.114, field (DW1IRF-5): "when we click on any of our button it
+    seems to not work although it does". A 1px nudge is invisible on a phone,
+    and Ping and Tune take seconds before anything else changes."""
+    import web_ui
+    check("a press is marked on the button", "function flash(" in web_ui.PAGE)
+    check("...with something visible for long enough to see", "@keyframes hit" in web_ui.PAGE)
+    check("every action button gets it", "b.onclick=()=>{flash(b);act(b.dataset.act);}" in web_ui.PAGE)
+    check("Start/Stop too", "flash(e.currentTarget)" in web_ui.PAGE)
+    check("and the phone's tap delay is removed", "touch-action:manipulation" in web_ui.PAGE)
+
+
+def test_saved_stations_all_stay_listed():
+    """v0.9.115, field (DW1IRF-5): pinged and saved DV1UK, then typed DX1PAR,
+    pinged and saved -- "when I clicked on dropdown only DX1PAR is
+    available". Two separate faults: pinging never added the station
+    (v0.9.114), and the datalist that replaced the dropdown filters its
+    suggestions by what is already in the box, so DV1UK was hidden rather
+    than missing."""
+    import sara_pingpong
+    import web_ui
+
+    class V:
+        def __init__(self, v=""):
+            self.v = v
+        def get(self):
+            return self.v
+        def set(self, x):
+            self.v = x
+    app = sara_pingpong.App.__new__(sara_pingpong.App)
+    app.targets = []
+    app._log = lambda *a, **k: None
+    app._refresh_target_list = lambda: None
+    app._save_settings = lambda: None
+    app.target_var = V()
+    app.target_loc_var = V("")
+    app.rx_gain_db_var = V("0")
+    app.tx_level_var = V("20")
+    app._pong_level = {}
+
+    for call in ("DV1UK", "DX1PAR"):
+        app.target_var.set(call)
+        sara_pingpong.App._remember_target(app, call)     # Ping
+        sara_pingpong.App._save_target(app)               # Save
+    calls = [t[0] for t in app.targets]
+    check("both stations are kept, in order", calls == ["DV1UK", "DX1PAR"])
+    check("...each with its own saved levels",
+          all(t[2] and "rx_gain_db" in t[2] for t in app.targets))
+    check("saving the second did not overwrite the first",
+          sara_pingpong.App._find_target(app, "DV1UK") is not None)
+    check("the page lists every saved station, whatever is typed in the box",
+          "s.targets.map" in web_ui.PAGE and "Saved stations" in web_ui.PAGE)
+
+
 if __name__ == "__main__":
+    gc.disable()                # see check()
     print(f"SARA-PP offline test suite — ofdm_core {ofdm.VERSION}")
     print("=" * 60)
     test_clean_roundtrip()
@@ -8137,6 +9294,129 @@ if __name__ == "__main__":
     test_sara_terminal()
     test_vara_style_gui()
     test_new_version_notice()
+    test_turnaround_and_dropout_figures()
+    test_transmit_audio_never_pauses()
+    test_sound_card_callback_only_takes_audio()
+    test_pi_device_and_errors()
+    test_cm108_report_length()
+    test_transmit_survives_a_closed_stream()
+    test_sound_card_period_capped_off_windows()
+    test_report_from_the_web_page()
+    test_web_setup_has_the_kiss_settings()
+    test_report_says_the_buffer_really_used()
+    test_kiss_port_waits_instead_of_giving_up()
+    test_web_level_sliders()
+    test_web_lamps_do_not_lag()
+    test_noise_floor_ignores_our_own_transmissions()
+    test_web_target_can_be_typed()
+    test_web_ping_picture()
+    test_ping_picture_is_kept_without_a_window()
+    test_report_says_which_machine()
+    test_rx_meter_shows_the_live_level()
+    test_pinging_remembers_the_station()
+    test_web_buttons_show_the_press()
+    test_saved_stations_all_stay_listed()
+    # v0.9.163: the per-station clock statistics live in their own file, so
+    # run it here too -- a suite that does not run a test lets it rot.
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_clock_stats.py")],
+                           capture_output=True, text=True, timeout=120)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the per-station clock statistics (test_clock_stats.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the per-station clock statistics (test_clock_stats.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_band_report.py")],
+                           capture_output=True, text=True, timeout=120)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the receive-band report (test_band_report.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the receive-band report (test_band_report.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_unsaved_levels.py")],
+                           capture_output=True, text=True, timeout=120)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the unsaved-levels warning (test_unsaved_levels.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the unsaved-levels warning (test_unsaved_levels.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_tune_confirm.py")],
+                           capture_output=True, text=True, timeout=120)
+        tail = (r.stdout or "").strip().splitlines()
+        check("confirming the tuned level (test_tune_confirm.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("confirming the tuned level (test_tune_confirm.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_caller_levels.py")],
+                           capture_output=True, text=True, timeout=120)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the gateway's gain against its callers (test_caller_levels.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the gateway's gain against its callers (test_caller_levels.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_scatter.py")],
+                           capture_output=True, text=True, timeout=900)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the scatter interleaver, and v0.9.174 interop (test_scatter.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the scatter interleaver, and v0.9.174 interop (test_scatter.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_channel_share.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("who held the channel (test_channel_share.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("who held the channel (test_channel_share.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_closing.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("teardown must not poison the next connection (test_closing.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("teardown must not poison the next connection (test_closing.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_clean_probe.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the clean probe must be reachable (test_clean_probe.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the clean probe must be reachable (test_clean_probe.py)", False, str(ex))
     print("=" * 60)
     n_fail = sum(1 for _, s, _ in results if s == FAIL)
     n_pass = sum(1 for _, s, _ in results if s == PASS)
