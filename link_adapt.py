@@ -460,8 +460,15 @@ def _encode_call(call: str, ssid_byte_low: int) -> bytes:
 def digipeat(frame: bytes, my_call: str, aliases=()):
     """The frame as this station repeats it, or None if it isn't ours to
     repeat: the first not-yet-repeated digipeater must be my_call (SSID
-    included) or one of the aliases. Sets that entry's H bit; an alias is
-    replaced by my_call so the path shows who really repeated it."""
+    included) or one of the aliases. Sets that entry's H bit and nothing else.
+
+    v0.9.222 (K6IRF, DW1IRF -> 4I1JKA-4 via DV1UK-8, DV1UK-8 the alias of
+    DV1UK-10): an alias used to be replaced by my_call. The far end then
+    answered via DV1UK-10, not via DV1UK-8 as the caller had asked. Winlink
+    Express took those answers for another connection and sent DM, so the
+    caller kept repeating its connect while 4I1JKA-4 kept polling. The alias
+    now stays in the path, as AX.25 digipeaters keep it, so both ends see
+    the path they set up."""
     a = ax25_addresses(frame)
     mine = norm_call(my_call)
     if a is None or not mine:
@@ -477,7 +484,7 @@ def digipeat(frame: bytes, my_call: str, aliases=()):
             return None
         off = 7 * k
         low = frame[off + 6] | H_BIT                 # keeps reserved + end-of-address bits
-        entry = frame[off:off + 6] + bytes([low]) if c == mine else _encode_call(mine, low)
+        entry = frame[off:off + 6] + bytes([low])   # the name it was sent via, alias or not
         return frame[:off] + entry + frame[off + 7:]
     return None
 
@@ -740,6 +747,8 @@ CAP_CODED = 0x04        # v0.9.24: decodes the coded Wide modes (ofdm_core.CODED
 # towards a station that would simply fail to decode it. Older stations do
 # not set it and never receive scattered frames.
 CAP_SCATTER = 0x08
+CAP_LDPC = 0x10         # v0.9.184-test: decodes the LDPC Wide L modes
+CAP_LEVEL = 0x20        # v0.9.239: reads the level tag and reports the level difference (LevelLoop)
 # v0.9.178: OFF by default. Two field runs with scatter active in 100% of
 # coded frames showed no gain, and the second was slower on the receive leg.
 # The mechanism it fixes is real and reproducible on the bench, but the bench
@@ -748,14 +757,41 @@ CAP_SCATTER = 0x08
 # operator turns it on, so with it off a v0.9.178 station is indistinguishable
 # from v0.9.174 on the air -- which makes a clean A/B possible.
 SCATTER_ENABLED = False
+# v0.9.184-test: decodes the LDPC-coded Wide L modes (fec_ldpc.py). Unlike
+# the scatter bit this one IS needed for correctness -- an LDPC frame is not
+# decodable by a station that has no decoder for it -- so nothing may be sent
+# in an L mode to a station that has not set this bit.
+#
+# Measured against the convolutional code it would replace, 1026 information
+# bits, BPSK over AWGN: about 1.2 dB at a fixed frame-error rate, which is
+# well under one ladder step and not on its own a reason to change anything.
+# The reason to try it is the width of the transition. From 50% frame loss
+# down to 5%:
+#
+#     rate 2/3: convolutional 1.17 dB, LDPC 0.53 dB
+#     rate 3/4: convolutional 1.15 dB, LDPC 0.60 dB
+#
+# Half as wide. That band -- where a mode half works, where one report looks
+# spotless and the next is lost -- is where the ladder flaps, which is what
+# v0.9.182 and v0.9.183 were both fighting. Whether a sharper threshold
+# actually steadies the ladder on a real path is NOT yet established; it is
+# a mechanism, not a measurement. That is what the A/B is for.
+#
+# OFF by default, and advertised only while it is on, so with it off this
+# station is indistinguishable from v0.9.183 on the air.
+LDPC_ENABLED = False
 
 
 def my_caps() -> int:
-    caps = CAP_QAM16 | CAP_QAM64 | CAP_CODED
-    return caps | CAP_SCATTER if SCATTER_ENABLED else caps
+    caps = CAP_QAM16 | CAP_QAM64 | CAP_CODED | CAP_LEVEL
+    if SCATTER_ENABLED:
+        caps |= CAP_SCATTER
+    if LDPC_ENABLED:
+        caps |= CAP_LDPC
+    return caps
 
 
-MY_CAPS = CAP_QAM16 | CAP_QAM64 | CAP_CODED
+MY_CAPS = CAP_QAM16 | CAP_QAM64 | CAP_CODED | CAP_LEVEL
 # v0.9.18: one more byte after caps: the median DATA-CARRIER S/N of the
 # frames reported on (int8, 0x80 = not measured). Versions up to v0.9.17
 # read the caps byte and ignore the rest. 64-QAM needs clean carriers, and
@@ -774,14 +810,21 @@ class Report:
     fec_avg_pct: int
     caps: int = 0       # v0.9.4: the SENDER's receive capabilities (CAP_*)
     carrier_snr_db: int | None = None   # v0.9.18: median data-carrier S/N
+    # v0.9.239 (LevelLoop): how much better the far station decoded our LOUDER
+    # frames than our quieter ones, in 0.25 dB steps (None = not measured), and
+    # how many of each it measured
+    level_delta_q: int | None = None
+    level_n: tuple = (0, 0)
 
     def pack(self) -> bytes:
         c = lambda v, lo, hi: max(lo, min(hi, int(round(v))))
         car = 0x80 if self.carrier_snr_db is None else (c(self.carrier_snr_db, -127, 127) & 0xFF)
+        lv = 0x80 if self.level_delta_q is None else (c(self.level_delta_q, -127, 127) & 0xFF)
         return REPORT_MAGIC + struct.pack("BBBBbBB", REPORT_VERSION, self.mode & 0xFF,
                                           c(self.n_ok, 0, 255), c(self.n_bad, 0, 255),
                                           c(self.snr_db, -128, 127), c(self.fec_max_pct, 0, 100),
-                                          c(self.fec_avg_pct, 0, 100)) + bytes([self.caps & 0xFF, car])
+                                          c(self.fec_avg_pct, 0, 100)) + bytes(
+            [self.caps & 0xFF, car, lv, c(self.level_n[0], 0, 255), c(self.level_n[1], 0, 255)])
 
 
 def _frames_end(payload: bytes) -> int | None:
@@ -820,9 +863,14 @@ def attach_report(payload: bytes, report: Report | None) -> bytes:
 
 def split_report(payload: bytes) -> Report | None:
     end = _frames_end(payload)
-    if end is None or len(payload) - end < REPORT_LEN:
+    if end is None:
         return None
-    return parse_report(payload[end:])
+    t = payload[end:]
+    if _has_level_tag(t):                       # v0.9.239: the level tag comes last
+        t = t[:-LEVEL_TAG_LEN]
+    if len(t) < REPORT_LEN:
+        return None
+    return parse_report(t)
 
 
 def parse_report(t: bytes) -> Report | None:
@@ -835,7 +883,235 @@ def parse_report(t: bytes) -> Report | None:
     car = None
     if len(t) > REPORT_LEN + 1 and t[REPORT_LEN + 1] != 0x80:
         car = struct.unpack("b", t[REPORT_LEN + 1:REPORT_LEN + 2])[0]
-    return Report(mode, n_ok, n_bad, snr, fmax, favg, caps, car)
+    lv, ln = None, (0, 0)
+    if len(t) >= REPORT_LEN_LEVEL:              # v0.9.239
+        if t[REPORT_LEN + 2] != 0x80:
+            lv = struct.unpack("b", t[REPORT_LEN + 2:REPORT_LEN + 3])[0]
+        ln = (t[REPORT_LEN + 3], t[REPORT_LEN + 4])
+    return Report(mode, n_ok, n_bad, snr, fmax, favg, caps, car, lv, ln)
+
+
+# ── v0.9.239: the far station sets our level (after Aether FM, KK4ODA) ──
+# DW1IRF: "this is what I have always been chasing since we had the problem
+# with tuning and adjusting audio settings". On FM only the OTHER station's
+# receiver can see what our audio level did: too low and the radio's noise
+# wins, too high and its mic limiter / deviation limiter clips the OFDM peaks
+# (DX1FLR on VARA FM: S/N +1.7 dB at a hot drive, +26 dB at -18 dB). Aether
+# FM (KK4ODA, ADR-0117 "The far station calibrates the level", MIT/Apache)
+# showed the cure on the air: send alternate frames 1.5 dB quieter and 1.5 dB
+# louder, let the far station say which decoded better, and step toward it.
+#
+# Here: every over-the-air frame to a peer that has CAP_LEVEL carries a 3-byte
+# tag at the very end of its batch (after the link report, so receivers older
+# than this read their report exactly as before and never see it). The
+# receiver measures each frame's data-carrier S/N -- an error-vector figure, so
+# clipping shows as well as noise -- per tag, and its next link report says
+# mean(louder) - mean(quieter). The sender steps its own offset for that peer
+# toward the better side. Only the modem's own digital level moves: the
+# Windows volume, the radio and the TX level setting stay where they are.
+#
+# Trailer layouts a receiver can meet: an old report alone (9-11 bytes), a
+# new report alone (14), a new report + tag (17), a tag alone (3).
+REPORT_LEN_LEVEL = REPORT_LEN + 5
+LEVEL_MAGIC = b"\xA5\x4C"
+LEVEL_TAG_LEN = 3
+LEVEL_TAG_ON = 0x02
+
+
+def _has_level_tag(t: bytes) -> bool:
+    return (len(t) in (LEVEL_TAG_LEN, REPORT_LEN_LEVEL + LEVEL_TAG_LEN)
+            and t[-LEVEL_TAG_LEN:-1] == LEVEL_MAGIC and bool(t[-1] & LEVEL_TAG_ON))
+
+
+def attach_level_tag(payload: bytes, louder: int) -> bytes:
+    """A batch (with or without its report) + the level tag: louder 1 = this
+    frame went out at the upper dither level, 0 = the lower."""
+    end = _frames_end(payload)
+    if end is None:
+        return payload
+    t = payload[end:]
+    if t and len(t) != REPORT_LEN_LEVEL:        # only after a report of this version (or none)
+        return payload
+    return payload + LEVEL_MAGIC + bytes([LEVEL_TAG_ON | (1 if louder else 0)])
+
+
+def split_level_tag(payload: bytes):
+    """1 / 0 for a tagged batch (louder / quieter), None for anything else."""
+    end = _frames_end(payload)
+    if end is None:
+        return None
+    t = payload[end:]
+    return (t[-1] & 1) if _has_level_tag(t) else None
+
+
+@dataclass
+class _PeerLevel:
+    offset_db: float = 0.0          # our level to this peer, relative to the TX level setting
+    louder: int = 0                 # which side the NEXT frame goes out at
+    can: bool = False               # they said CAP_LEVEL
+    last_mode: int | None = None
+    logged_db: float = 0.0
+    reports: int = 0
+    lost_next: int = 3              # v0.9.241: see LevelLoop.LOST_SIDE_MIN
+    floor_db: float | None = None   # v0.9.242: lowest offset that keeps both levels arriving
+
+
+class LevelLoop:
+    """Each peer's TX level, set by what that peer measures (see above).
+
+    Control law, per report that carries a measurement (Aether ADR-0117 §2.3):
+      delta = how much better the louder frames decoded (dB);
+      |delta| < DEADBAND_DB: hold; else offset += MU * delta, at most
+      MAX_DOWN_DB down or MAX_UP_DB up per report (coming down from a clipping
+      level is urgent, going up is not), within [MIN_DB, MAX_DB].
+    A report on a different mode from the last one is skipped: the far station
+    restarts its measurement when our mode changes, and Auto's step up or
+    down is not a level verdict."""
+    DITHER_DB = 1.5
+    DEADBAND_DB = 0.5
+    MU = 0.5
+    MAX_DOWN_DB = 1.0
+    MAX_UP_DB = 0.5
+    # far from the best level the difference is large and certain: well below
+    # it (louder better by >= FAST_DELTA_DB) or well above (quieter better by
+    # >= BIG_DELTA_DB, heavy clipping) take bigger steps. Simulated FM channel
+    # with a mic limiter: from 12 dB too low, 20 reports at 0.5 dB a step.
+    FAST_DELTA_DB = 2.0
+    FAST_UP_DB = 1.0
+    BIG_DELTA_DB = 6.0
+    BIG_DOWN_DB = 2.0
+    # v0.9.241, field (DW1IRF -> DX1FLR-10, 0.9.240): with DW1IRF's level
+    # 6.8 dB under its setting, EVERY quieter frame was lost -- DX1FLR's log
+    # shows exactly every other transmission missing (SABM, RR, the 492-byte
+    # retries...) while the louder ones arrived at S/N +29 dB. A frame that
+    # doesn't decode can't be measured, so the far station never had both
+    # levels to compare and the loop never moved: three sessions failed with
+    # REJ / poll loops. The report says how many frames of each level were
+    # measured; LOST_SIDE_MIN of one and none of the other means the missing
+    # level isn't getting through at all -- move toward the one that is, by
+    # the whole dither span.
+    LOST_SIDE_MIN = 3
+    # v0.9.242, field (DW1IRF -> DX1FLR-10, 0.9.241): the rescue worked (all
+    # three sessions completed, 14.7 kB at 659 bps), but the loop then walked
+    # back down -- DX1FLR measured the quieter frames 1.8-4.2 dB better each
+    # time -- straight to the same cliff (quieter frames lost below about
+    # -8 dB) three times in eight minutes, a REJ/poll stall each time. Better
+    # S/N right up to a cliff is real on that path; the loop has to remember
+    # it. After a lost level at offset o (its quieter frames at o - DITHER
+    # were lost), the offset never again goes below o + DITHER + FLOOR_MARGIN_DB,
+    # so the quieter frames stay FLOOR_MARGIN_DB above where they vanished.
+    # Kept per station with the offset; Auto-Tune or Save for the station
+    # clears it.
+    FLOOR_MARGIN_DB = 0.5
+    MIN_DB = -12.0
+    MAX_DB = 6.0
+    LOG_STEP_DB = 1.0
+
+    def __init__(self, enabled: bool = True):
+        self._lock = threading.RLock()
+        self.enabled = enabled
+        self.peers: dict[str, _PeerLevel] = {}
+
+    @_locked
+    def on_report(self, peer: str, rep: Report):
+        """A link report from peer. -> a line for the log when our level to
+        them has moved by LOG_STEP_DB since last said, else None."""
+        p = self.peers.setdefault(peer, _PeerLevel())
+        p.can = bool(rep.caps & CAP_LEVEL)
+        if not (self.enabled and p.can):
+            return None
+        if rep.level_delta_q is None:
+            return self._one_side_lost(peer, p, rep)
+        p.lost_next = self.LOST_SIDE_MIN
+        if p.last_mode is not None and rep.mode != p.last_mode:
+            p.last_mode = rep.mode
+            return None
+        p.last_mode = rep.mode
+        p.reports += 1
+        delta = rep.level_delta_q / 4.0
+        if abs(delta) < self.DEADBAND_DB:
+            return None
+        up = self.FAST_UP_DB if delta >= self.FAST_DELTA_DB else self.MAX_UP_DB
+        down = self.BIG_DOWN_DB if delta <= -self.BIG_DELTA_DB else self.MAX_DOWN_DB
+        step = max(-down, min(up, self.MU * delta))
+        low = self.MIN_DB if p.floor_db is None else max(self.MIN_DB, p.floor_db)
+        p.offset_db = max(low, min(self.MAX_DB, p.offset_db + step))
+        if abs(p.offset_db - p.logged_db) >= self.LOG_STEP_DB:
+            p.logged_db = p.offset_db
+            which = "louder" if delta > 0 else "quieter"
+            return (f"Auto level to {peer}: {p.offset_db:+.1f} dB from the TX level setting "
+                    f"({peer} decodes our {which} frames {abs(delta):.1f} dB better)")
+        return None
+
+    def _one_side_lost(self, peer, p, rep):
+        lo, hi = (rep.level_n or (0, 0))[:2]
+        if min(lo, hi) != 0 or max(lo, hi) < p.lost_next:
+            return None
+        p.lost_next = max(lo, hi) + self.LOST_SIDE_MIN      # once per new evidence
+        step = 2 * self.DITHER_DB if lo == 0 else -2 * self.DITHER_DB
+        if lo == 0:                                          # v0.9.242: remember the cliff
+            f = min(self.MAX_DB, p.offset_db + self.DITHER_DB + self.FLOOR_MARGIN_DB)
+            p.floor_db = f if p.floor_db is None else max(p.floor_db, f)
+        p.offset_db = max(self.MIN_DB, min(self.MAX_DB, p.offset_db + step))
+        p.logged_db = p.offset_db
+        return (f"Auto level to {peer}: only our {'louder' if lo == 0 else 'quieter'} frames are reaching "
+                f"{peer} ({max(lo, hi)} of them, none of the other level) -- "
+                f"{'up' if step > 0 else 'down'} {abs(step):.0f} dB to {p.offset_db:+.1f} dB from the TX level setting")
+
+    @_locked
+    def next_frame(self, peer: str):
+        """(louder 0/1, gain multiplier) for the next frame to peer, or None
+        (off, or a peer that hasn't said it measures)."""
+        p = self.peers.get(peer)
+        if not self.enabled or p is None or not p.can:
+            return None
+        louder = p.louder
+        p.louder ^= 1
+        db = p.offset_db + (self.DITHER_DB if louder else -self.DITHER_DB)
+        return louder, 10 ** (db / 20.0)
+
+    @_locked
+    def offset(self, peer: str) -> float:
+        p = self.peers.get(peer)
+        return p.offset_db if p is not None else 0.0
+
+    @_locked
+    def forget(self, call: str):
+        """Auto-Tune set this station's level afresh: start from it again."""
+        b = base_call(call)
+        for k, p in self.peers.items():
+            if base_call(k) == b:
+                p.offset_db = p.logged_db = 0.0
+                p.floor_db = None
+
+    @_locked
+    def to_dict(self) -> dict:
+        return {k: round(p.offset_db, 2) for k, p in self.peers.items() if abs(p.offset_db) >= 0.25}
+
+    @_locked
+    def floors(self) -> dict:
+        return {k: round(p.floor_db, 2) for k, p in self.peers.items() if p.floor_db is not None}
+
+    @_locked
+    def load_floors(self, d: dict):
+        for k, v in (d or {}).items():
+            try:
+                v = max(self.MIN_DB, min(self.MAX_DB, float(v)))
+            except (TypeError, ValueError):
+                continue
+            p = self.peers.setdefault(str(k).upper(), _PeerLevel())
+            p.floor_db = v
+            p.offset_db = max(p.offset_db, v)
+
+    @_locked
+    def load(self, d: dict):
+        for k, v in (d or {}).items():
+            try:
+                v = max(self.MIN_DB, min(self.MAX_DB, float(v)))
+            except (TypeError, ValueError):
+                continue
+            p = self.peers.setdefault(str(k).upper(), _PeerLevel())
+            p.offset_db = p.logged_db = v
 
 
 def first_frame_calls(payload: bytes):
@@ -864,6 +1140,7 @@ class _PeerRx:
     fec_pcts: list = field(default_factory=list)
     cars: list = field(default_factory=list)      # v0.9.18: data-carrier S/N per frame
     last_seen: float = 0.0
+    lv: tuple = field(default_factory=lambda: ([], []))   # v0.9.239: quality of quieter / louder frames
 
 
 # Receiver rejections that mean "a real frame from the other station was
@@ -875,6 +1152,7 @@ LOST_REASONS = ("fec_uncorrectable", "crc_fail", "snr_too_low_for_mode")
 class RxStats:
     """How we hear each peer, since we last reported to it."""
     ACTIVE_PEER_S = 20.0      # an undecodable frame is blamed on the peer heard this recently
+    LEVEL_MIN_EACH = 2        # v0.9.239: frames of each level before the difference is reported
     MIN_BAD_SNR_DB = 5.0      # ...and only if it was a real frame, not noise
 
     def __init__(self):
@@ -889,12 +1167,17 @@ class RxStats:
 
     @_locked
     def on_frame(self, src: str, modulation: int, snr_db, fec_corrected: int, payload_len: int,
-                 now: float | None = None, carrier_snr_db=None):
+                 now: float | None = None, carrier_snr_db=None, louder=None):
         now = time.time() if now is None else now
         p = self.peers.setdefault(src, _PeerRx())
         if p.mode != modulation:          # report on one mode at a time
             p.n_ok, p.n_bad, p.snrs, p.fec_pcts, p.cars = 0, 0, [], [], []
+            p.lv = ([], [])
             p.mode = modulation
+        if louder in (0, 1):              # v0.9.239: LevelLoop's measurement
+            q = carrier_snr_db if carrier_snr_db is not None else snr_db
+            if q is not None:
+                p.lv[louder].append(float(q))
         p.n_ok += 1
         if snr_db is not None:
             p.snrs.append(float(snr_db))
@@ -927,11 +1210,17 @@ class RxStats:
         p = self.peers.get(peer)
         if p is None or (p.n_ok + p.n_bad) == 0 or p.mode < 0:
             return None
+        lo, hi = p.lv
+        dq, ln = None, (len(lo), len(hi))
+        if len(lo) >= self.LEVEL_MIN_EACH and len(hi) >= self.LEVEL_MIN_EACH:
+            dq = int(round(4 * (sum(hi) / len(hi) - sum(lo) / len(lo))))
+            p.lv = ([], [])           # else keep collecting into the next report
         r = Report(mode=p.mode, n_ok=p.n_ok, n_bad=p.n_bad, caps=self.my_caps,
                    snr_db=int(round(statistics.median(p.snrs))) if p.snrs else -128,
                    fec_max_pct=int(round(max(p.fec_pcts))) if p.fec_pcts else 0,
                    fec_avg_pct=int(round(sum(p.fec_pcts) / len(p.fec_pcts))) if p.fec_pcts else 0,
-                   carrier_snr_db=int(round(statistics.median(p.cars))) if p.cars else None)
+                   carrier_snr_db=int(round(statistics.median(p.cars))) if p.cars else None,
+                   level_delta_q=dq, level_n=ln)
         p.n_ok, p.n_bad, p.snrs, p.fec_pcts, p.cars = 0, 0, [], [], []
         return r
 
@@ -1400,11 +1689,11 @@ class SpeedController:
         if p is not None:
             p.closing = True
 
-    def peer_scatters(self, call) -> bool:
-        """May we use the scatter ordering towards this station?
+    def _peer_cap(self, call, bit: int) -> bool:
+        """Has this station told us it has this capability?
 
-        Only once it has told us it understands it. Silence means an older
-        station, so the answer stays no and nothing changes for it.
+        Silence means an older station, so the answer stays no and nothing
+        changes for it.
         """
         if not call:
             return False
@@ -1418,7 +1707,20 @@ class SpeedController:
                 if base_call(k) == want:
                     p = v
                     break
-        return bool(p is not None and p.caps & CAP_SCATTER)
+        return bool(p is not None and p.caps & bit)
+
+    def peer_scatters(self, call) -> bool:
+        """May we use the scatter ordering towards this station?"""
+        return self._peer_cap(call, CAP_SCATTER)
+
+    def peer_ldpc(self, call) -> bool:
+        """May we send an LDPC-coded frame to this station?
+
+        Unlike scatter, this one is load bearing: a station without the
+        decoder cannot recover an L-mode frame by trying harder, so a wrong
+        answer here is a lost frame rather than a missed optimisation.
+        """
+        return self._peer_cap(call, CAP_LDPC)
 
     def _max_for(self, p: _PeerTx) -> int:
         """v0.9.4: 16-QAM Wide only for a station that said it decodes it;

@@ -109,6 +109,20 @@ has "gateway runs chat on -12" "$cfg" "APPLICATION 2,CHAT,,DW1IRF-12"
 has "gateway allows linked"    "$cfg" "ENABLE_LINKED=1"
 conf_set PROFILE client >/dev/null; conf_load
 
+head2 "bpq32.cfg -- the VARA FM port (0.9.225)"
+conf_set SARA_DIR "$TMP/sara" >/dev/null; conf_load
+cfg="$(gen_bpq32)"
+hasnt "no VerityRF built yet: no VARA port" "$cfg" "DRIVER=VARA"
+mkdir -p "$TMP/sara/verityrf"; printf '#!/bin/sh\n' > "$TMP/sara/verityrf/verityrf"; chmod +x "$TMP/sara/verityrf/verityrf"
+cfg="$(gen_bpq32)"
+has "VerityRF built: LinBPQ gets a VARA port"    "$cfg" "DRIVER=VARA"
+has "...on SARA FM's VARA port"                  "$cfg" "ADDR 127.0.0.1 8300"
+has "...as port 2"                               "$cfg" "PORTNUM=2"
+conf_set VARA_ENABLE 0 >/dev/null; conf_load
+cfg="$(gen_bpq32)"
+hasnt "VARA_ENABLE=0 leaves it out"              "$cfg" "DRIVER=VARA"
+conf_unset VARA_ENABLE; conf_unset SARA_DIR; conf_load
+
 # -------------------------------------------------------- generated linmail
 head2 "linmail.cfg -- the mailbox settings"
 conf_set OPERATOR_NAME LOT >/dev/null
@@ -162,6 +176,90 @@ hasnt "RMS in the partner list is not duplicated" "$lm" 'TOCalls = "RMS";
 is "every BBS number is unique" \
    "$(printf '%s' "$lm" | grep -oE '\^0\^[0-9]+\^1\^0\^0\^' | sort | uniq -d | wc -l)" "0"
 
+# ---------------------------------------------------------------------------
+# 0.9.184, field (DW1IRF-5): "I also noticed in the Outbox 4 duplicate mails
+# for other stations... Like the PI station is running like a BBS and not a
+# standalone client station."
+#
+# His station had four partners, and every one of them was written with
+# ATCalls = "PHL" and HRoutes = "PHL.ASIA" -- four entries each claiming
+# everything bound for the Philippines. One bulletin to ALL@PHL was queued to
+# all four and would have gone on the air four times. /outbox proved it: msg
+# 74 against DV1UK, DX1CW, DX1FLR and DX1PAR, one message wearing four rows.
+#
+# The area routing belongs to the ONE uplink that routes onward -- the home
+# BBS. Everyone else keeps TOCalls, so mail addressed to that station still
+# forwards straight there, and claims nothing else.
+#
+# Both fields, because they catch different mail: ATCalls is the @BBS of a
+# bulletin, HRoutes the hierarchical route of a personal address. Blanking
+# one alone just moves the duplication.
+head2 "the area routing goes on the home BBS alone"
+_field() {   # _field <entry> <key> -- that entry's value, or EMPTY
+    printf '%s' "$2" | awk -v want="$1" -v key="$3" '
+        /^  [A-Z0-9][A-Z0-9-]* :$/ { cur=$1 }
+        cur==want && $0 ~ ("^    " key " = ") {
+            v=$0; sub(/.*= "/,"",v); sub(/";[[:space:]]*$/,"",v)
+            print (v==""?"EMPTY":v); exit }'
+}
+conf_set HOME_BBS "DV1UK.NCR.LUZ.PHL.ASIA" >/dev/null
+conf_set FORWARD_PARTNERS "DV1UK-4:Home,DX1FLR-4,DX1PAR-4,DX1CW-4" >/dev/null
+conf_load
+lm="$(gen_linmail)"
+is "the home BBS carries the area"        "$(_field DV1UK "$lm" ATCalls)"  "PHL"
+is "...and the hierarchical route"        "$(_field DV1UK "$lm" HRoutes)"  "PHL.ASIA"
+is "...and this station's full H-route"   "$(_field DV1UK "$lm" HRoutesP)" "NCR.LUZ.PHL.ASIA"
+for _p in DX1FLR DX1PAR DX1CW; do
+    is "$_p claims no area"               "$(_field $_p "$lm" ATCalls)"  "EMPTY"
+    is "...nor any hierarchical route"    "$(_field $_p "$lm" HRoutes)"  "EMPTY"
+    is "...nor an H-route of its own"     "$(_field $_p "$lm" HRoutesP)" "EMPTY"
+done
+# The count is the thing that was wrong: four claims where there should be one.
+is "exactly one entry claims the area" \
+   "$(printf '%s' "$lm" | grep -c 'ATCalls = "PHL"')" "1"
+# ...but every partner is still reachable, which is what TOCalls is for.
+for _p in DV1UK DX1FLR DX1PAR DX1CW; do
+    is "$_p is still addressable directly" "$(_field $_p "$lm" TOCalls)" "$_p"
+done
+
+# The home BBS need not be first in the list.
+conf_set FORWARD_PARTNERS "DX1FLR-4,DX1CW-4,DV1UK-4:Home" >/dev/null; conf_load
+lm="$(gen_linmail)"
+is "the home BBS carries it wherever it sits in the list" \
+   "$(_field DV1UK "$lm" ATCalls)" "PHL"
+is "...and the first partner does not"  "$(_field DX1FLR "$lm" ATCalls)" "EMPTY"
+
+# Something must always claim it. A station where nothing does has nowhere to
+# queue packet mail for other stations, and that fails silently: the message
+# is written, accepted, and never leaves.
+conf_set HOME_BBS "" >/dev/null; conf_load
+lm="$(gen_linmail)"
+is "with no home BBS the first partner takes the routing" \
+   "$(_field DX1FLR "$lm" ATCalls)" "PHL"
+is "...and still only one does" \
+   "$(printf '%s' "$lm" | grep -c 'ATCalls = "PHL"')" "1"
+
+conf_set HOME_BBS "4I1JKA.NCR.LUZ.PHL.ASIA" >/dev/null; conf_load
+lm="$(gen_linmail)"
+is "a home BBS that is not a partner falls back to the first" \
+   "$(_field DX1FLR "$lm" ATCalls)" "PHL"
+is "...and still only one claims the area" \
+   "$(printf '%s' "$lm" | grep -c 'ATCalls = "PHL"')" "1"
+
+# A client with the one partner the installer now suggests.
+conf_set HOME_BBS "DV1UK.NCR.LUZ.PHL.ASIA" >/dev/null
+conf_set FORWARD_PARTNERS "DV1UK-4:Home BBS" >/dev/null; conf_load
+lm="$(gen_linmail)"
+is "the one-partner client still claims its area" \
+   "$(_field DV1UK "$lm" ATCalls)" "PHL"
+is "...exactly once" "$(printf '%s' "$lm" | grep -c 'ATCalls = "PHL"')" "1"
+has "...and RMS is still there for email" "$lm" "RMS :"
+is "...with RMS claiming no area of its own" "$(_field RMS "$lm" ATCalls)" "EMPTY"
+
+conf_set FORWARD_PARTNERS "DV1UK-4:Packet mail,DX1FLR-4,RMS:Check email" >/dev/null
+conf_load
+lm="$(gen_linmail)"
+
 # Without partners the file still holds the operator and RMS.
 conf_set FORWARD_PARTNERS "" >/dev/null; conf_load
 lm="$(gen_linmail)"
@@ -196,6 +294,12 @@ lm="$(gen_linmail)"
 hasnt "the entry's own name is not called as a station" "$lm" "C 1 RMS"
 hasnt "...nor a gateway written without its SSID"       "$lm" "C 1 DX1PAR"
 has   "...and the real gateways are still called"       "$lm" "C 1 DX1FLR-10"
+# 0.9.225: a VARA FM gateway is called on LinBPQ's VARA port
+conf_set RMS_GATEWAYS "DV1UK-10,vara:4I1JKA-10" >/dev/null; conf_load
+lm="$(gen_linmail)"
+has   "a VARA: gateway is called on port 2"             "$lm" "ATT 2\\r\\nC 4I1JKA-10"
+has   "...a plain one still on SARA FM's port 1"        "$lm" "C 1 DV1UK-10"
+hasnt "...and the VARA: prefix isn't sent on the air"   "$lm" "VARA:4I1JKA"
 # The self-test must say so on a station that already has one.
 conf_set RMS_GATEWAYS "DV1UK-10,DX1FLR-10" >/dev/null; conf_load
 mkdir -p "$TMP/badrms"

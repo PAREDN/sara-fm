@@ -166,6 +166,1724 @@ by `test_offline.py`, including a full software-only round trip
 (KISS frame → OFDM air link → KISS frame again) with no BPQ32, radio,
 or network required to verify the whole chain.
 
+## v0.9.243 — Volunteer station, always on: SARA and VARA FM both listening
+
+DW1IRF, 2026-12-17: "a SARA FM version for users where it will work similar to
+a Gateway this way we don't have to close and open the application each time we
+change winlink express session" -- "we will just keep the SARA FM running and
+always listening and when we open a session it just connect to either packet
+kiss port or Vara tcp port."
+- **A third station role, "Volunteer, always on"** (gateway_role.ROLE_ALWAYS_ON;
+  Settings > Devices > Modem > This station is, and the installer's first page).
+  SARA FM does what BPQ32 does on a gateway: it starts its own VerityRF on the
+  VARA port (8300, this PC only, status port 8320, rig control off) and keeps it
+  running beside SARA's modem (Modem: SARA). Winlink Express's Packet session
+  goes to the KISS port and its VARA FM session to VerityRF's port, opened and
+  closed as often as wanted; nothing switches and nothing needs restarting.
+  Incoming VARA FM P2P calls are heard too.
+- The two take turns keying the radio through the radio lock (PAREDN-RADIO;
+  radio 2: PAREDN-RADIO-2), as on the gateways. VerityRF gets it through
+  VERITYRF_PTT_RADIO_LOCK, so PAREDN's VerityRF 0.1.28-paredn.2 or later is
+  needed (it is in SARA FM's verityrf folder).
+- **gateway_role.Keeper** starts VerityRF once SARA's modem is up and the radio
+  is idle (opening the RA-Board releases PTT, which would cut a transmission),
+  starts it again if it quits (3 times in 10 minutes, then it is left stopped
+  and the log says so), stops it with the modem (Stop) and with SARA FM.
+- **PTT:** an RA-Board (CM108, also a Digirig Lite), VOX or Hamlib. A COM port
+  (RTS/DTR, CI-V: a Digirig Mobile) opens in one program only, so always on is
+  refused for those, with why; they keep Auto. Windows only for now (the Pi has
+  Auto's "On call").
+- VARA Ping and VARA Tune work as on a gateway: a second VerityRF for the ping,
+  taking turns through the lock, refused while VerityRF is in a session or
+  transmitting. VARA Tune's best drive becomes the station's VARA drive level,
+  and VerityRF restarts with it when the radio is idle. Winlink Express talks to
+  VerityRF directly, so its sessions use that one level for every station (the
+  per-station drive levels apply to VARA Ping).
+- Station report: "Modem: Always on -- SARA on the KISS port and VerityRF on
+  VARA port 8300 ...".
+- **VCRUNTIME140.dll next to verityrf.exe** (4F1PUZ-10, a fresh Windows 10:
+  "VCRUNTIME140.dll was not found"). build_exe.bat copies SARA FM's own copy
+  into the verityrf folder, so the installer puts it in SARA FM's verityrf
+  folder and in C:\VerityRF on a gateway.
+- Tests: test_always_on.py (44).
+- **Pi menu, updating from a bundle** (DW3IRF, 0.9.232 -> 0.9.243): the 0.9.243
+  zip had no webmail, so the menu found an old bundle's 1.21.0 still in
+  ~/paredn-station and offered to put it over the station's 1.32.0 (it only
+  checked that the two differed). Now only a newer webmail is offered. And the
+  "NEWER than the one about to be installed" question, asked inside $( ), drew
+  its screen into the captured folder name ("cd: ...: File name too long");
+  it is drawn on the terminal now. The Pi bundle carries webmail 1.32.0 again.
+
+## v0.9.242 — Automatic TX level remembers where a level vanished
+
+DW1IRF -> DX1FLR-10 (both 0.9.241):
+- **The rescue worked.** "only our louder frames are reaching DX1FLR-10 ...
+  up 3 dB" fired, and all three sessions completed: 9.9 kB, 3.8 kB back,
+  and 14.7 kB at 659 bps.
+- **But it happened three times in eight minutes.** After each rescue,
+  DX1FLR kept measuring DW1IRF's quieter frames 1.8-4.2 dB better. The
+  loop walked back down to -6.8 dB, the quieter frames (about -8.3 dB)
+  vanished again, and the result was a REJ/poll stall each time.
+- **Why.** Better S/N right up to a cliff is real on that path, so the loop
+  has to remember the cliff.
+- **The fix.** When a level vanishes at offset o, the offset never again
+  goes below o + 1.5 + 0.5 dB. The quieter frames stay 0.5 dB above where
+  they disappeared.
+  - The floor is kept per station with the offset (settings
+    "level_floors") and shown in the station report: "DX1FLR-10 -4.8 dB
+    (not below -4.8)".
+  - Auto-Tune or Save for that station clears it.
+- Tests: test_level_loop.py (42).
+
+## v0.9.241 — Automatic TX level: when one of the two levels never arrives
+
+DW1IRF -> DX1FLR-10 (both 0.9.240):
+- **The first sessions went well.** 11 kB went from DW1IRF at 1142 bps.
+- **The next three failed** with REJ / poll loops. DW1IRF's Automatic TX
+  level had settled 6.8 dB under its TX level setting. At that point EVERY
+  quieter frame was lost: DX1FLR's log shows exactly every other
+  transmission missing (SABM, RR, the 305-, 492- and 509-byte frames),
+  while the louder ones arrived at S/N +29 dB.
+- **Why the loop never moved.** A frame that doesn't decode can't be
+  measured. DX1FLR never had both levels to compare, so it never reported
+  a difference, and DW1IRF's speed control saw "0 lost".
+- **The fix.** The link report already says how many frames of each level
+  were measured. 3 or more of one level and none of the other now means
+  the missing level isn't getting through. The level moves toward the one
+  that is, by the whole dither span (3 dB), and the log says so. Each new
+  batch of that evidence moves it again; once both levels arrive, normal
+  measuring takes over.
+  - In the channel simulation with frames below a level simply lost: from
+    -9 dB it climbs out and keeps both levels above the cliff.
+- Tests: test_level_loop.py (37).
+
+## v0.9.240 — DCD ignores a quiet 1 kHz whine; Automatic TX level seen working
+
+DX1FLR (0.9.239, DCD "SARA-PP signals only"), one night's report:
+- **The DCD lamp was mostly yellow.** "DCD busy 15s ... SARA-PP signal ...
+  level -50 dBFS ... fill tone +19 dB" was logged 30+ times. Something at
+  the input whines near 1 kHz, close to SARA FM's fill tone. Hovering
+  around -50 dBFS, the "never busy below this" floor, it kept dropping out
+  for a moment, so it was never heard 12 s unbroken and never marked
+  foreign. It cost a session: DX1FLR waited 27 s for "clear" ("held by
+  another SARA FM station's carrier ... -50 dBFS") while DW1IRF polled
+  three times and gave up (DM).
+  - A fill tone more than 20 dB below the weakest station heard in the last
+    10 minutes doesn't count as a station. On FM a station's audio arrives
+    at much the same level however strong its signal; DX1FLR's callers were
+    at -8..-22 dBFS. With no station heard yet, it behaves as before.
+  - Dropouts shorter than 1.5 s don't restart the 12 s count that marks a
+    steady tone as foreign.
+  - In "SARA-PP signals only" the stuck-DCD log line no longer suggests
+    switching to it. It points at the whine instead (cabling, the
+    interface's ground, USB noise).
+- **Automatic TX level (0.9.239) worked on the air.**
+  - "Auto level to DW1IRF: -2.0 dB ... DW1IRF decodes our quieter frames
+    6.8 dB better", then -3.0 dB: DX1FLR had been overdriving DW1IRF.
+  - DW1IRF's frames arrived alternating -10 / -13 dBFS, which is its own
+    dither working.
+- Tests: test_dcd_quiet_whine_below_stations. Without the fix it fails the
+  same way the field did: busy 47%, and the wavering whine never marked
+  foreign.
+
+## v0.9.239 — Automatic TX level: the far station sets our level
+
+DW1IRF: "this is what I have always been chasing since we had the problem
+with tuning and adjusting audio settings. I always wanted to have a standard
+setting for each Gateway." Following Aether FM (KK4ODA). Its VARA FM
+side-by-side doubled VARA's rate from the drive level alone, and its ADR-0117,
+"The far station calibrates the level" (MIT/Apache), is the method used here.
+On FM only the OTHER station's receiver sees what our level did. Too low and
+the radio's noise wins. Too high and the mic or deviation limiter clips the
+OFDM peaks. DX1FLR on VARA FM showed it: S/N +1.7 dB hot, +26 dB at -18 dB.
+
+- **Every session tunes itself.** Frames to a station alternate between
+  1.5 dB below and 1.5 dB above our level. The far station measures each
+  frame's data-carrier S/N, an error-vector figure that shows clipping as
+  well as noise. Its next link report says how much better the louder
+  frames decoded than the quieter ones. We step toward the better side:
+  - half the difference, with a 0.5 dB deadband;
+  - at most 1 dB down or 0.5 dB up per report;
+  - 2 dB down when quieter is better by 6 dB or more (heavy clipping), and
+    1 dB up when louder is better by 2 dB or more;
+  - kept within -12..+6 dB of the TX level setting;
+  - a report on a new mode is skipped, so Auto's speed steps aren't taken
+    as level verdicts.
+- **Each station on its own.** A gateway serving many callers settles on
+  each caller's best level in the session, on top of its one TX level. The
+  learned offset is saved per station, so the next session starts there.
+  Auto-Tune or Save for a station starts its offset at 0 again.
+- **Only the modem's own digital level moves.** The Windows volume, the
+  radio and the TX level setting stay as set. The level never goes past
+  the sound card's full scale.
+- **On the air:** a 3-byte tag at the very end of each batch, after the link
+  report. The link report gains 3 bytes (difference in 0.25 dB, frames
+  measured). Capability CAP_LEVEL (0x20): a station tags only frames to a
+  station that has said it measures. Older stations read their report
+  exactly as before, never see the tag, and are never dithered to. BPQ32 and
+  AX.25 see nothing new.
+- **Settings > SARA Setup > Link > "Automatic TX level"**, on by default.
+  The log says "Auto level to K6IRF-10: -2.0 dB from the TX level setting
+  (K6IRF-10 decodes our quieter frames 1.8 dB better)" each time it has
+  moved 1 dB. The station report has an "Auto level:" line with each
+  station's offset.
+- **Simulated FM channel with a mic limiter (QPSK Wide):** from 6 dB too
+  hot and from 10 dB too quiet, both settle near the same best level
+  within 5 to 11 reports.
+- **Not changed:** VARA FM. VerityRF has to stay VARA-compatible, so its
+  level is still fm_drive and VARA Tune.
+- Tests: test_level_loop.py (31). test_scatter / test_ldpc now allow the
+  new caps bit.
+
+## v0.9.238 — Why a VARA ping goes unanswered; gateway log wording
+
+DV1UK-10's report: two VARA Pings to DW1IRF-10 got no answer, and the log
+was misleading.
+- An unanswered VARA Ping now says the three usual reasons:
+  - the far station answers only while its VARA program is open and
+    listening. A volunteer's SARA FM on its own doesn't answer VARA FM.
+  - it answers only the callsign that program registered (DW1IRF-10 is not
+    DW1IRF).
+  - wide and narrow don't hear each other.
+- A gateway's VARA Ping logged "(narrow)" while its VerityRF ran wide. It
+  now names the bandwidth it actually uses, which is BPQ32's VerityRF's.
+- On a gateway, "VARA port 8300 is taken -- by an old VerityRF ...?" is
+  replaced by "VARA port 8300 is BPQ32's VerityRF's, as it should be".
+- Tests: test_two_radios.py (33).
+
+## v0.9.237 — A gateway warns when BPQ32's VerityRF has no drive level
+
+DX1FLR-10: with no fm_drive in verityrf.toml, BPQ32's VerityRF transmitted at
+its own -5 dB. DW1IRF heard it at S/N +1.7 dB. After adding
+`fm_drive = -18`, it was +26 dB both ways. Installing 0.9.236 doesn't change
+a file that's already written, so other gateways could still be running at
+-5 dB.
+- On a gateway, SARA FM reads BPQ32's verityrf.toml (this radio's file) once
+  per run.
+  - With no fm_drive, the log warns that it transmits at -5 dB, too hot,
+    and says how to fix it: Set up VARA FM's drive level, or the line to
+    add, then restart BPQ32.
+  - A level above -10 dB gets a gentler note.
+  - At -18, nothing is logged.
+- Tests: test_two_radios.py (31).
+
+## v0.9.236 — Set up VARA FM writes the VARA drive level
+
+DX1FLR: "The VARA FM audio is too hot while the SARA FM is just right ... I
+adjust the Volume control of the PC down and VARA FM now got a good Ping. But
+now the SARA FM is too weak." BPQ32's VerityRF takes its TX level only from
+verityrf.toml. Set up VARA FM never wrote one, so it used VerityRF's own
+default of -5 dB, about 13 dB hotter than PAREDN's -18. The Windows volume
+is shared by SARA FM and VerityRF, so lowering it for one starved the other.
+- Set up VARA FM has a "VARA drive level (dB)" box (-30 to 0) and writes it
+  as `fm_drive` under [modem]. It opens with the file's value, else the
+  station's VARA drive, else -18. The read-back check includes it.
+- The Windows volume stays where SARA FM is right. VARA FM's level is set
+  here.
+- On a gateway, VARA Tune's advice names this box.
+- Tests: test_verityrf_setup.py (57).
+
+## v0.9.235 — Two radios at one station (VHF and UHF)
+
+DW1IRF: "How can we use SARA FM if we have 2 radios like in our DU3FS Gateway.
+VHF and UHF" -- DU3FS, DV1UK, DV1OTT and 4I1JKA run two. The same callsign
+and SSIDs are used on both radios (-10 gateway, -4 BBS, -8 digipeater).
+
+Each radio gets its own copy of SARA FM. Settings, levels, logs and the
+single-copy check already belong to a copy's folder. What the two copies
+must not share is now kept apart:
+
+|                       | radio 1           | radio 2               |
+|-----------------------|-------------------|-----------------------|
+| folder                | C:\SARA-FM        | C:\SARA-FM-2          |
+| VARA port (VerityRF)  | 8300              | 8400                  |
+| VerityRF status port  | 8320              | 8420                  |
+| radio lock (gateway)  | PAREDN-RADIO      | PAREDN-RADIO-2        |
+| BPQ32's VerityRF file | verityrf.toml     | verityrf-radio2.toml  |
+| KISS port             | the station's own | its own (8106 to start) |
+
+- **Settings > Devices > Modem > Add a second radio on this PC:** copies the
+  installed program to C:\SARA-FM-2 with station-radio.txt "2". The first
+  radio's settings, levels and logs are not copied. On a gateway, the copy
+  starts with Windows and restarts after a crash, as the first copy does.
+  SARA-FM-Setup updates C:\SARA-FM-2 too from then on.
+- **Radio on this PC: 1 / 2** in the same place, for a copy made by hand.
+- **Set up VARA FM** in radio 2's copy writes verityrf-radio2.toml (VARA port
+  8400, status port 8420, lock PAREDN-RADIO-2), checks it with
+  `verityrf --config <file> --print-config`, and gives the BPQ32 line
+  `ADDR 127.0.0.1 8400 PATH C:\VerityRF\verityrf.exe --config <file>`. If a
+  BPQ32 doesn't take options in PATH, start that VerityRF from a shortcut.
+- A gateway watches its own radio's VerityRF (8320 or 8420). The VerityRF
+  that SARA FM starts itself (Auto, VARA Ping) is told the matching status
+  port, and a gateway's ping VerityRF still has none.
+- verityrf.toml now writes `status_port = 8320` out. That is VerityRF's
+  default, so radio 1's file means the same as before.
+- Tests: test_two_radios.py (26), test_verityrf_setup.py (52).
+
+## v0.9.234 — New-version notice from dx1prd.org, with a download link
+
+DW1IRF: "just upload the latest version on our dx1prd.org website and then SARA
+FM when it detects a new version be able to provide a download link in the app".
+- SARA FM first asks https://dx1prd.org/downloads/sara-fm/latest.json, and
+  GitHub after that. The file is three lines: version, url and notes (see
+  docs/latest.json.example).
+- Its "url" is the link the status-bar notice opens. It can be the installer
+  itself, so the browser downloads it, or a page. Help > Check for a new
+  version shows the note and asks "Download it now?".
+- Only an https link on dx1prd.org or github.com is followed. Anything else
+  opens the downloads page instead, so a typo or a changed file can't send a
+  volunteer to someone else's download.
+- Nothing is sent but the request itself, with SARA FM's version in the
+  User-Agent. No callsign is sent, as before.
+
+## v0.9.233 — Pi: a VARA gateway is called with ATT 2, then C CALL
+
+DW3IRF's first webmail test over VARA: LinBPQ's script `C 2 K6IRF-10` never
+reached SARA FM's VARA port. LinBPQ refuses that form for a VARA port, and
+the script's ELSE then called K6IRF-10 on SARA FM. A VARA port is attached
+first and then called (DW1IRF: "ATT port number ... and then directly C
+CALLSIGN-10").
+- paredn-setup writes a `VARA:` gateway as `ATT 2` then `C CALL` in the RMS
+  connect script. docs/RASPBERRY_PI.md is updated to match.
+- Tests: pi/tests/test-paredn.sh.
+
+## v0.9.232 — VARA Tune's result in the ping picture; live RX level during a VARA ping
+
+DW3IRF on 0.9.231: VARA Ping now showed its result, but VARA Tune showed
+nothing, even at the end, and the RX level never moved during a Ping or Tune.
+- VARA Tune: 0.9.231 put only text in the picture and left the S/N boxes
+  empty, because a Tune has no single ping to show. The boxes now show the
+  best drive level's average S/N in both directions. Underneath is each drive
+  level tried, with the best one marked.
+- RX level: VerityRF's status port opens about 1 s after it starts. SARA FM's
+  first try came too early ("Connection refused") and the next try was 3 s
+  later, so a 5 s ping was nearly over before any reading arrived. It now
+  retries every 0.4 s until the first connection, and the refusal while
+  VerityRF is starting is no longer logged as a problem.
+- Tests: test_ptt_server.py (23).
+
+## v0.9.231 — A VARA Ping's answer in the phone's ping picture
+
+DW3IRF: after 0.9.230 the Pi's VARA Pings to K6IRF were answered (log:
+"K6IRF answered the VARA FM ping: they hear you S/N +25.0 dB, you hear them
+S/N +21.1 dB"), and VARA Tune got 5 of 5 and chose -15 dB. The phone still
+looked like "no result": its ping picture, the S/N boxes, was drawn only by
+SARA FM pings. A VARA answer went only to the log and a short line under the
+status.
+- VARA Ping fills the same boxes now: "You hear K6IRF" with our S/N, and
+  "K6IRF hears you" with theirs. The VU at both ends goes underneath, and no
+  answer shows as a timeout saying why. VARA Tune puts its per-level summary
+  there too.
+- Tests: test_ptt_server.py (20).
+
+## v0.9.230 — VerityRF on the Pi gets SARA FM's RX gain
+
+DW3IRF: the Pi's VARA Ping keyed and K6IRF's pong was heard on the radio,
+but no S/N came back: VerityRF didn't decode it. The interface's capture
+level is set low on the Pi (Mic 29%), and SARA FM makes up the rest in
+software (RX gain +24 dB). VerityRF took the raw samples, some 20 dB down.
+- On Linux VerityRF is now started with SARA FM's RX gain as its own input
+  gain (VERITYRF_AUDIO_INPUT_GAIN_DB, held to VerityRF's -20..+20 dB).
+  Windows is unchanged: there the recording level is kept where VARA FM
+  wants it.
+- Tests: test_ptt_server.py (18), test_vara_mode.py (the Check knows the
+  new variable).
+
+## v0.9.229 — Volunteers install to C:\SARA-FM
+
+K6IRF: SARA-FM-Setup put volunteers' SARA FM in
+%LOCALAPPDATA%\Programs\SARA FM, inside the hidden AppData folder, so
+users couldn't find it, for example to point Winlink Express at it. Now
+every new install goes to **C:\SARA-FM**, as gateways already did.
+- Not Program Files: SARA FM keeps its settings and logs next to itself, and
+  Program Files can't be written without administrator rights. C:\SARA-FM
+  needs none.
+- An installed copy is now recognised by the installer's station-role.txt
+  wherever it is (for the one-time switch to Auto and the early VARA port),
+  and the old AppData folder too.
+- An upgrade still installs where the copy already is. To move a copy that
+  sits in AppData, uninstall and install again: its settings are brought
+  over (the search now includes %LOCALAPPDATA%\Programs).
+- Tests: test_install.py (67).
+
+## v0.9.228 — SARA FM's PTT for VerityRF is opened before it keys
+
+DW3IRF: VerityRF ran (ALSA, PTT through SARA FM) and sent its ping, but the
+radio never keyed. SARA FM's PTT for VerityRF (0.9.226) was made and never
+opened, so VerityRF's "T 1" was answered and keyed nothing. It is opened now,
+on the RA-Board and GPIO pin SARA FM's own modem uses.
+- Tests: test_ptt_server.py (16: opened before keying, released and closed
+  on stop).
+
+## v0.9.227 — VerityRF on Linux told to use ALSA
+
+DW3IRF (Pi 4, 32-bit Raspberry Pi OS: VerityRF armv7): with the PTT
+working, VerityRF still ran degraded with "Audio backend failed: not
+available in this build". Its default on Linux is PulseAudio, which PAREDN's
+Pi build leaves out. On Linux SARA FM now starts it with --backend cpal
+(ALSA). That is what the device names SARA FM hands it
+("plughw:CARD=Device,DEV=0") belong to.
+- Tests: test_ptt_server.py (13), test_vara_mode.py (DU3FS's Windows
+  command line checked as Windows).
+
+## v0.9.226 — On the Pi, SARA FM keys the radio for VerityRF
+
+DW3IRF, the first VARA Ping on the Pi: VerityRF said "PTT device '0d8c:0012'
+not found" and ran degraded. On the Pi SARA FM opens the RA-Board through
+hidapi's libusb back end, which takes the board from the kernel. That leaves
+no /dev/hidraw, and on Linux VerityRF keys a CM108 only through hidraw.
+- **ptt_server.py.** While VerityRF runs for SARA FM on Linux, SARA FM
+  answers on 127.0.0.1:(VARA port + 30), 8330, with the rigctld commands
+  VerityRF's PTT uses: "T 1" / "T 0" -> RPRT 0, "t" -> 0/1, anything else
+  -> RPRT -11. VerityRF runs with --ptt rigctld --rigctld 127.0.0.1:8330 and
+  keeps its own lead and tail. SARA FM's own PTT does the keying, so the
+  CM108 through libusb, Pi GPIO, RTS/DTR, CI-V and Hamlib all work for
+  VerityRF now. Pi GPIO and CI-V had no VerityRF keying before.
+- The radio is never left keyed: it is released when VerityRF's connection
+  goes, when the server stops (with VerityRF), and after 35 s keyed
+  (VerityRF's own limit is 30 s).
+- Checked against the real VerityRF 0.1.28-paredn.2 built for Linux: a ping
+  keyed through the server with the 0.6 s lead.
+- pi/build_verityrf_pi.sh: on a Pi with less than 3 GB of memory, one job,
+  no debug info, no LTO, and a 3 GB swap file. The DW3IRF build did finish,
+  but its last step is the heaviest.
+- Windows is unchanged (VerityRF keys the RA-Board itself).
+- Tests: test_ptt_server.py (12).
+
+## v0.9.225 — Auto "on call": LinBPQ on the Pi reaches VARA FM gateways
+
+K6IRF chose this way (A): VerityRF only for the call, SARA FM's modem the
+rest of the time. The Pi is tested as a user station first.
+- **On call** (vara_door._OnCall, setting vara_on_call: on by default on
+  Linux, off on Windows; Devices > Modem and the phone's Settings):
+  - LinBPQ connects to the VARA port when it starts and stays there. Before,
+    that switched Auto to VerityRF for good.
+  - Now SARA FM answers the program's setup commands itself and remembers
+    them: MYCALL (with REGISTERED, as VerityRF answers), LISTEN, BW, CHAT,
+    and the rest.
+  - A CONNECT asks for VerityRF. The remembered setup is replayed to it, its
+    answers kept from the program. The station's own VARA drive goes first,
+    then the CONNECT, then bytes pass through on both ports.
+  - 8 s after DISCONNECTED, VerityRF stops and SARA FM's modem comes back,
+    with LinBPQ still connected.
+  - LinBPQ's own KISS link is dropped for the call when it is idle, and
+    reconnects. A Packet session moving data turns the call away
+    (DISCONNECTED to the program).
+  - A station on call can't be called on VARA FM: it is a client.
+- **LinBPQ's bpq32.cfg** (pi/lib/paredn-gen.sh) gets a VARA FM port, port 2,
+  ADDR 127.0.0.1 8300, once VerityRF is built (or with VARA_ENABLE=1;
+  VARA_ENABLE=0 leaves it out).
+- **RMS gateways**: "VARA:4I1JKA-10" is called on port 2 (C 2 ...); a plain
+  callsign stays on SARA FM (C 1 ...). The setup wizard says so.
+- docs/RASPBERRY_PI.md: the mail-through-VARA part.
+- Tests: test_vara_door.py (72: the door on call, and the window switching
+  for LinBPQ's call and back), pi/tests/test-paredn.sh (the VARA port and
+  VARA: gateways).
+
+## v0.9.224 — VerityRF on the Raspberry Pi (first steps)
+
+K6IRF wants the Pi station (DW3IRF: SARA FM, LinBPQ and PAREDN Webmail on a
+Pi 4, run from the phone) to reach VARA FM gateways too.
+- **pi/build_verityrf_pi.sh** builds PAREDN's VerityRF on the Pi (Rust and
+  the ALSA/udev headers, cpal + serial + cm108, no Hamlib, no PulseAudio).
+  It adds a swap file when there is under 3 GB of memory, checks for
+  "paredn" and the radio lock, and installs into ~/sara-fm/verityrf. This
+  feature set was checked to build on Linux here. Cross-building for the Pi
+  isn't possible in this workspace, because Rust's download site is blocked.
+- **The sound card on Linux.** SARA FM's PortAudio name ("USB Audio Device:
+  - (hw:2,0)") is matched to VerityRF's ALSA name for the same card
+  ("plughw:CARD=Device,DEV=0") through /proc/asound/cardN/id
+  (vara_mode.alsa_device).
+- **The phone page** has VARA Ping and VARA Tune buttons, the result under
+  the status line, and the VARA drive level in Settings.
+- **VARA Ping with LinBPQ on the KISS port.** LinBPQ stays connected all the
+  time, so the old "close the Packet session first" refusal blocked every
+  ping. Now only a session moving data refuses; an idle KISS program is
+  dropped for the ping and reconnects.
+- docs/RASPBERRY_PI.md: a VARA FM through VerityRF section.
+- Not yet: a VARA port in LinBPQ's bpq32.cfg. LinBPQ would stay connected to
+  it, and in Auto that keeps VerityRF on and SARA FM's modem off for good.
+  It needs a decision first.
+- Tests: test_vara_mode.py (Pi ALSA names), test_offline.py (the page's VARA
+  controls).
+
+## v0.9.223 — Set up VARA FM: a VARA FM digipeater callsign
+
+K6IRF: SARA FM's digipeater only repeats SARA FM frames. A VARA FM caller
+going via DV1UK-8 needs BPQ32's VerityRF to digipeat, which is its
+modem.fm_digipeater setting (off unless set). Set up VARA FM wrote the
+settings file without it, so a hand-added line was lost on every rewrite.
+- **"VARA FM digipeater"** callsign box in Set up VARA FM. It writes
+  fm_digipeater and checks that VerityRF reads it back. It is filled from
+  verityrf.toml, or for a first setup from SARA FM's digipeater alias when
+  that digipeater is on. Empty means no digipeater; a callsign that isn't
+  valid is refused.
+- Tests: test_verityrf_setup.py (52).
+
+## v0.9.222 — The digipeater keeps the alias in the path
+
+K6IRF: Winlink Express at DW1IRF connected to 4I1JKA-4 via DV1UK-8, the
+digipeater alias of the DV1UK-10 gateway. The connection never came up,
+and after Winlink Express hung up, 4I1JKA-4 kept polling for a minute.
+- **Cause.** The digipeater replaced the alias with its own callsign
+  (DV1UK-8 -> DV1UK-10*). 4I1JKA-4 answered via DV1UK-10. Winlink Express
+  expects the path it called on (DV1UK-8), so it took the UA and I-frames
+  for another connection and sent DM. Those DMs went out already marked as
+  repeated, so no digipeater carried them. The caller kept repeating its
+  SABM, and 4I1JKA-4 kept polling until its retries ran out. The same
+  substitution set off the false "a frame from DW1IRF... this station
+  didn't send it" note.
+- **Fix.** A frame sent via an alias is repeated with the alias kept and
+  only its H bit set (DV1UK-8*), as AX.25 digipeaters do, so both ends see
+  the path they set up.
+- Tests: test_offline.py digipeater checks (the alias kept; the reply
+  repeated the same way).
+
+## v0.9.221 — Simple settings, with "Show advanced settings"
+
+K6IRF: volunteers are used to VARA FM, which has little to set. SARA Setup
+and Devices now show only his list until "Show advanced settings" (at the
+bottom of either window) is ticked:
+- **SARA Setup:** Station (My callsign, Gauge title, Also answer pings to)
+  and the KISS TCP port.
+- **Devices:** Sound card and PTT (input, output, PTT, RA-Board and Detect,
+  GPIO, Test PTT, Test tone, serial port, Pi GPIO, CI-V, Hamlib).
+
+Everything else stays set and working, just out of sight: the KISS
+frame's other rows, SARA Chat, Link, Digipeater, Modem, Levels and timing,
+and RX level. The box is remembered (show_advanced); a new install and an
+upgrade start simple.
+- Tests: test_simple_view.py (9).
+
+## v0.9.220 — SARA FM ping during a VARA FM session; Set up VARA FM remembers the radio
+
+K6IRF:
+- **SARA FM ping with Winlink's VARA FM session open.** In Auto,
+  VerityRF had the radio and Ping said "switch the Modem to SARA". Now, if
+  VerityRF is idle (the session window open, no link), SARA FM's modem
+  starts beside it for that one ping and stops again on the pong or
+  timeout. The VARA FM session stays open throughout. While VerityRF is
+  linked or transmitting, the ping waits: opening the RA-Board releases PTT,
+  which would cut a VARA transmission. In plain VARA modes the message
+  now says "SARA or Auto".
+- **Set up VARA FM remembers the radio.** The microphone, speakers, PTT,
+  bandwidth and port were blank every time the window opened. It now opens
+  with what verityrf.toml has. With no settings yet, it starts from SARA
+  FM's own sound card and RA-Board, which on a gateway is the same radio.
+  SARA FM's cut-off device names are matched to VerityRF's full ones.
+- Tests: test_gateway_role.py (53), test_verityrf_setup.py (47).
+
+## v0.9.219 — A VARA drive level per station
+
+- **A VARA drive level per station** (K6IRF). SARA FM levels were already
+  saved per station; VARA FM had one drive level for all.
+  - VARA Tune saves the best level for the station it tuned
+    (settings: vara_drives).
+  - VARA Ping sends it ahead of the PING.
+  - In Auto, a Winlink VARA FM session's CONNECT to that station gets a
+    DRIVELEVEL first through the VARA port. VerityRF's OK to it is kept from
+    the program. A station without its own level goes back to the general
+    one, so the last station's level never carries over.
+  - A base callsign finds a station's level when only one is saved for it.
+  - The general "VARA drive level" is for stations without their own.
+  - Not in the VARA modes outside Auto, where the program talks to VerityRF
+    directly.
+- Tests: test_vara_door.py (+11), test_install.py (+1).
+
+## v0.9.218 — A gateway answers SARA FM pings to its gateway callsign
+
+K6IRF, pinging the DV1UK gateway from DW1IRF: SARA FM answered only DV1UK,
+and BPQ32's VerityRF only DV1UK-10. So a caller had to change the target
+between a SARA FM ping and a VARA FM ping.
+- **SARA Setup > Station > "Also answer pings to"**: callsigns this station
+  also answers SARA FM pings to. On a gateway, that is its callsign with
+  SSID, as VARA FM callers use it (DV1UK-10); several are separated with
+  commas. The pong comes from the callsign that was pinged, so the caller
+  sees the station it called. An SSID not listed is another station and is
+  not answered. Callers now ping DV1UK-10 on both modems.
+- **Back to a volunteer station** ("This station is") sets Modem: Auto again.
+  On DW1IRF it had stayed on SARA after the gateway install, and Winlink
+  Express's VARA FM session found nothing on port 8300.
+- Tests: test_gateway_role.py (49).
+
+## v0.9.217 — Set up VARA FM; twin CM108 boards; VARA Ping on a gateway
+
+K6IRF, first gateway install on his own station:
+- **"Set up VARA FM..."** is the new name of "Set up VerityRF for a gateway...",
+  so it reads as the VARA FM side of the gateway.
+- **Writing the settings with BPQ32 running.** The setup's copy of
+  verityrf.exe into C:\VerityRF failed (BPQ32's VerityRF was running from
+  there), and that also stopped the settings being written. Now a blocked
+  copy uses the VerityRF already in C:\VerityRF and writes the settings
+  anyway. The setup also starts with C:\VerityRF\verityrf.exe when
+  SARA-FM-Setup put it there.
+- **Two CM108s with the same USB id.** K6IRF has the radio's RA-Board and a
+  CM108 for the PC's speakers, both 0d8c:0012. VerityRF given "0d8c:0012"
+  keys the first one Windows lists, which could be the speakers' adapter.
+  - Twin boards are now told apart by their Windows device path, which
+    VerityRF opens with hidapi's open_path (cm108.rs), as on a Pi by
+    /dev/hidraw. This covers Set up VARA FM and SARA FM's own VARA modes.
+  - The setup's PTT list names the boards as SARA FM does ("RA-Board-1
+    (0d8c:0012)"), with SARA FM's own RA-Board selected first.
+- **VARA Ping and VARA Tune on a gateway.** They refused with "a program is
+  on SARA FM's KISS port", but on a gateway BPQ32 is always there.
+  - On a gateway SARA FM now starts a VerityRF of its own for the ping,
+    beside its modem: same radio and sound card, the radio lock, its own
+    port, no status port (8320 is BPQ32's), and the bandwidth from BPQ32's
+    verityrf.toml.
+  - It starts only while SARA FM and BPQ32's VerityRF are both idle, because
+    opening the RA-Board releases PTT. Otherwise the log says "the radio is
+    busy (...) -- try again in a moment".
+  - A verityrf.exe without the radio lock is not started there.
+  - VARA Tune on a gateway says what to put in verityrf.toml
+    (fm_drive = N) for BPQ32's VerityRF.
+- build_exe.bat's last lines point both volunteers and gateways at
+  SARA-FM-Setup. The zip is for running by hand.
+- Tests: test_gateway_role.py (41), test_verityrf_setup.py (twin boards,
+  blocked copy, SARA FM's board first), test_vara_mode.py (Windows paths).
+
+## v0.9.216 — The gateway side: one installer, a shared radio, BPQ32's VerityRF watched
+
+PAREDN gateways run BPQ32 with two modems on one radio: VerityRF (started by
+BPQ32) for VARA FM callers, SARA FM for SARA FM callers.
+- **One installer, a choice.** SARA-FM-Setup's first page asks "What is this
+  PC?": a volunteer station (as before: %LOCALAPPDATA%\Programs\SARA FM,
+  Modem: Auto) or a PAREDN gateway. A gateway gets:
+  - C:\SARA-FM;
+  - PAREDN's VerityRF in C:\VerityRF, where BPQ32.cfg's PATH points. A
+    VerityRF that BPQ32 is running is moved aside (verityrf-old.exe), so
+    BPQ32 keeps going; the new one is used from BPQ32's next start. It is
+    never removed by an uninstall;
+  - Start with Windows through SARA-FM-keep-running.bat (in the user's
+    Startup), which starts SARA FM again after a crash but not after a
+    normal close;
+  - on first start, "Set up VerityRF for a gateway" opens by itself
+    (--setup-gateway). BPQ32.cfg stays the sysop's.
+  The answer is in station-role.txt and remembered by the installer, so an
+  upgrade asks nothing and keeps every setting.
+- **The station's role** (gateway_role.py), also in Settings > Devices >
+  Modem > "This station is". A gateway runs Modem SARA (never switched to
+  Auto, and no early VARA door: port 8300 is BPQ32's VerityRF's).
+- **Shared radio lock** (radio_lock.py). On a gateway SARA FM's PTT takes an
+  OS file lock, %ProgramData%\PAREDN\PAREDN-RADIO.lock, from before keying to
+  after releasing. PAREDN's VerityRF 0.1.28-paredn.2 takes the same lock
+  (ptt.radio_lock in verityrf.toml, which the gateway setup now writes), so
+  the two never transmit together. The OS frees it if a modem crashes. After
+  15 s of waiting a modem transmits anyway and logs it. The gateway setup
+  leaves the key out for an older verityrf.exe, which would refuse it, and
+  says so. build_exe.bat warns about such a build.
+- **BPQ32's VerityRF watched** (127.0.0.1:8320). Each VARA FM session is
+  logged with the peer, its length, bytes each way and S/N. While VerityRF is
+  linked or transmitting, the lamps and gauges show it; otherwise they show
+  SARA FM.
+- Tests: test_gateway_role.py (29, including a lock held by another process
+  and by one that crashed). test_verityrf_setup.py has the radio lock (38),
+  and test_install.py the role (63).
+
+## v0.9.215 — PAREDN's VerityRF ships in SARA FM's source
+
+K6IRF: "the VerityRF folder that we add before we run build_exe.bat -- can we
+not add it on the source?" The source now carries verityrf\verityrf.exe:
+PAREDN's build, 0.1.28-paredn.1, built by K6IRF with build_verityrf.bat. It
+comes with VerityRF's LICENSE, SOURCE.txt (where its source is, as the GPL
+requires) and PAREDN-CHANGES.md. build_exe.bat puts all four into every build
+and installer, so VARA FM's ping and VARA Tune work out of the box, on any PC.
+- **"VARA lvl" in the SPEED caption** stayed at 1 at full speed (K6IRF).
+  VerityRF reports a level for each direction, and SARA FM showed the
+  receive one. When sending, the station's answers are short acknowledgements
+  that stay at level 1 while our own level climbs. It now shows the level of
+  the direction carrying the data, the faster one.
+
+## v0.9.214 — VerityRF keys the radio as early as SARA FM does
+
+K6IRF, side by side on 4I1JKA-10:
+- "You hear": VARA FM +18.3, VerityRF +18. The receive side agrees.
+- "They hear you": VARA FM +25.0 (VU -28), VerityRF +18 (VU -32). That is
+  7 dB worse S/N for only 4 dB less level.
+
+SARA FM's TX delay at DW1IRF is 600 ms (the radio is keyed over RemoteRig).
+VerityRF keys only 50 ms before its audio by default ("lead 0.050 s"), so the
+start of each transmission went out before the radio was fully on the air.
+VARA FM has its own TX Delay.
+
+- SARA FM's TX delay is now handed to VerityRF as its PTT lead
+  (VERITYRF_PTT_LEAD, 0-2 s), for pings, VARA Tune and Winlink sessions alike.
+  VerityRF's start-up line shows it, e.g. "(lead 0.600 s, ...)".
+
+## v0.9.213 — VARA Tune: 5 pings, up to VerityRF's loudest, adding up per station
+
+K6IRF compared VARA FM's ping with SARA FM's VARA Ping on four gateways
+(4I1JKA-10, DV1UK-10, DX1FLR-10, DV1XQX-10):
+- How we hear them: much the same with both.
+- How they hear us: 4-8 dB worse S/N with VerityRF at the -12 dB that VARA
+  Tune had chosen. The gateways' VU showed VerityRF 8-14 dB quieter than VARA
+  FM at its -18, so the two drive scales differ.
+- 0.9.212's VARA Tune never tried anything louder than -8 dB.
+
+Changes:
+- **VARA Tune: 5 pings**, one at each of -20, -15, -10, -5 and 0 dB (K6IRF:
+  "about 5 pings and 5 pongs"), about 25 seconds.
+- One ping per level is noisy, so each station's results add up across runs
+  until SARA FM is closed, and the choice uses all of them. Run it a few
+  times.
+- The results box in the Ping window scrolls, so every drive level shows.
+
+## v0.9.212 — VARA Tune: the drive level the far station hears best
+
+K6IRF: "put a similar Auto Tune like in SARA FM, where the station sends
+about 10 pings and the other station sends a report". VARA FM's pong is that
+report: the far station's S/N of each ping.
+
+- **VARA Tune** (a button in the Ping window, needs PAREDN's VerityRF):
+  - Pings at drive levels -30, -26, -22, -18, -14 and -10 dB, 2 each, then
+    takes a closer look 2 dB either side of the best.
+  - That is about 18 pings, a minute and a half.
+  - VerityRF's DRIVELEVEL changes the drive level while it runs, so it is all
+    one connection, with no restarts.
+  - The best level (highest average far-end S/N, ties to the quieter) is set
+    in Settings > Devices > Modem and saved. Each level's average is listed in
+    the log and the window.
+  - Works with the Winlink VARA FM session open too, through its connection.
+- **build_exe.bat** warns when the VerityRF going into the build is not
+  PAREDN's.
+- **VARA Ping** says so in the log when it had to fall back to the short link
+  test because VerityRF has no ping.
+
+## v0.9.211 — VARA Ping averages per drive level; Check VerityRF shows its result
+
+K6IRF tuned VerityRF's drive level with VARA Ping (-8 to -30 dB). One ping's
+S/N swung by up to 5 dB with the path alone, more than the effect being
+measured, and the log did not show which ping was at which drive level.
+- Each VARA Ping result names the drive level VerityRF actually used, read
+  back from its status port, e.g. "[VerityRF drive level -24 dB]".
+- The pings are averaged per drive level, and the best so far (highest
+  average S/N at the far end) is marked, e.g. "drive -18 dB: they hear you
+  S/N +11.0 dB, VU -31 dB (average of 2 pings) <- best so far". Ping several
+  times at each setting and compare the averages.
+- **Check VerityRF** shows its result in a box in front of the Devices
+  window, as well as in the log behind it.
+
+## v0.9.210 — VARA Ping: VARA FM's real ping, with VerityRF's PAREDN build
+
+VerityRF 0.1.28 has no VARA FM ping. K6IRF's recording of VARA FM pinging
+4I1JKA showed the ping and pong frames. The pong carries the pinged
+station's S/N (tenths of a dB) and VU (+60). PAREDN's build of VerityRF
+(0.1.28-paredn.1, see its PAREDN-CHANGES.md) adds:
+- A `PING MYCALL TARGET` host command. Its ping is byte for byte VARA FM's
+  own, and it answers `PINGACK TARGET <their S/N> <their VU> <our S/N>
+  <our VU>` or `PINGFAIL TARGET TIMEOUT|BUSY`.
+- Answers to VARA FM pings while it listens.
+
+VARA Ping now sends PING first:
+- **PAREDN VerityRF:** one ping, one pong, and no link, so nothing shows in
+  the gateway's BPQ32. Both sides of the Ping window fill in, as in VARA FM's
+  own: S/N and VU each way.
+- **Unchanged VerityRF:** it answers WRONG, and VARA Ping falls back to the
+  short link test as before.
+
+## v0.9.209 — VARA Ping's S/N on VARA FM's scale
+
+K6IRF recorded a VARA FM ping to 4I1JKA. Decoded with VerityRF's own
+receiver, the gateway's pong measured 10.7 dB where VARA FM showed +10.8.
+In a link, VerityRF reports S/N 3.5 dB below what it measures
+(arq/adapt.rs SNR_OFFSET_DB = -3.5), which is why VARA Ping showed +7. VARA
+Ping now adds the 3.5 dB back, so its figure compares with VARA FM's own
+Ping window.
+
+The recording also showed VARA FM's ping and pong frames. The pong carries
+the gateway's S/N of us (tenths of a dB) and its VU (+60): 15.9 dB and
+-33 dB, exactly VARA FM's "hears you" figures. Using that needs a VerityRF
+that sends VARA FM pings, which comes separately.
+
+## v0.9.208 — VerityRF's drive level; the right station in the session line
+
+K6IRF compared pings to 4I1JKA:
+- SARA's ping: +22 dB / +26 dB.
+- VARA FM's own ping: +10.8 dB / +15.9 dB.
+- VARA Ping through VerityRF: +7 dB, level 1 (566 bps).
+VARA FM on that interface transmits at drive level -18 dB. SARA FM gave
+VerityRF no drive level, so it used its own default of -5 dB, 13 dB hotter,
+which is enough to over-deviate and be heard badly at the gateway.
+
+- **VARA drive level** in Settings > Devices > Modem: -30 to 0 dB, on VARA
+  FM's scale, starting at -18 dB. It is handed to VerityRF
+  (VERITYRF_MODEM_FM_DRIVE) when SARA FM's sound card and PTT are used.
+  Changing it restarts VerityRF.
+- The session line named our own call ("session with DW1IRF") when we
+  called. VerityRF's activity log writes the caller's call. It now names
+  the station, from VerityRF's status port.
+- The other station's S/N of us is not available through VerityRF.
+  VARA FM's ping frame carries it, but VerityRF neither sends nor answers
+  ping frames, and a connection passes no far-end S/N to the program.
+
+## v0.9.207 — VARA Ping: the S/N is back
+
+K6IRF: 0.9.206's shorter VARA Ping showed no S/N. On the calling side
+VerityRF gives no S/N with the station's answer: it reports one for the
+first frame the station sends after our GO (session.rs on_connect_reply,
+then rx_stats). 0.9.206 read the answering side's code by mistake. VARA
+Ping now waits for that one S/N (up to 6 s), then disconnects at once.
+That is still no longer than needed, and the S/N box fills in.
+
+## v0.9.206 — VARA Ping: shorter on the air, the S/N in the Ping window
+
+- **Shorter.** VARA Ping now disconnects as soon as the link is up. 0.9.203–205
+  held the link 3 s first. VerityRF's source (0.1.28, fm_engine.rs) reports
+  the S/N of the station's answer just before "CONNECTED", so nothing is lost.
+  If the S/N hasn't come yet, VARA Ping waits up to 1 s for it.
+- **The result is in the Ping window**, not only the log. "You hear …" shows
+  the S/N, and the status line reads e.g. "VARA FM wide: 4I1JKA-10 answered
+  in 3.1 s, level 1 (566 bps)", with a hint when the S/N is low.
+  - The "… hears you" side reads "(VARA does not report this)": VARA gives the
+    program only the S/N it measured itself.
+- From VerityRF's source: VARA FM's frame format has a ping kind, but
+  VerityRF neither sends one nor answers one (session.rs ignores any request
+  that isn't a connect), and it has no PING host command. So a short
+  connection is as close to a ping as VerityRF can do. VerityRF's own
+  "Connection test" works the same way (linktest.rs).
+
+## v0.9.205 — VARA Ping with the Winlink VARA FM session open
+
+K6IRF: VARA Ping was refused ("a Winlink VARA session is using VerityRF")
+because Winlink Express's VARA FM session window keeps its connection to the
+modem open. In Auto that connection passes through SARA FM, so VARA Ping
+now borrows it while the session is idle.
+- The ping's CONNECT, VerityRF's answers (S/N, level, CONNECTED,
+  DISCONNECTED) and the DISCONNECT go between SARA FM and VerityRF only.
+- Winlink Express sees none of it. What it sends during the ping waits and
+  goes on afterwards.
+- Not while the session is connected over the air.
+
+## v0.9.204 — Auto: the VARA port opens before anything else loads
+
+K6IRF, installed 0.9.203: the first Winlink Express VARA FM session failed
+because SARA FM opened late, and the second try worked. A cold start (the
+first run after installing or after a reboot, with antivirus checking every
+file) took longer than Winlink Express waits for the VARA port.
+
+- In Auto, SARA FM now opens the VARA port at the very start of the program,
+  before the modem, numpy and the window load. The session's connection
+  waits there with its first commands, for up to 60 s.
+- When the window is up it takes the port over. A session already waiting
+  goes straight to VerityRF, without starting SARA's modem first.
+- A station not on Auto closes that early port again at once.
+
+## v0.9.203 — the installed SARA FM's first start no longer stalls
+
+K6IRF, first install of 0.9.202: the console window came up blank and
+minimized, but SARA FM's window never appeared. At its first start, an
+installed SARA FM looks for the settings of the SARA FM used before. That
+search began with all of C:\ and used up its whole budget there, so the
+window waited and Downloads was never reached. Now Downloads, Desktop and
+Documents are searched first, each with a budget of its own. C:\ is only
+searched two levels deep (C:\SARA-FM, C:\BPQ32\SARA-FM), and the whole
+search stops after 8 seconds. The console says what it is doing meanwhile.
+- **Modem: Auto narrow in the installed copy.** K6IRF's settings came over
+  saying SARA, the only choice before 0.9.199, so Auto never came up. An
+  installed SARA FM (the volunteers' copy) now switches a saved SARA to Auto
+  narrow once, and says so in the log. A station that picks SARA again keeps
+  it. Gateways run from the zip and keep their setting, so VARA FM's port
+  8300 stays theirs.
+- **VARA Ping** (a button in the Ping window). VerityRF has no ping command
+  that SARA FM knows of, so this is a link test, done the way Winlink
+  Express would do it: MYCALL, CONNECT to the station, read the S/N and
+  speed level VerityRF reports, then DISCONNECT.
+  - Result, e.g.: "4I1JKA-10 answered on VARA FM in 6.2 s, narrow, S/N +16 dB,
+    level 3 (2400 bps)".
+  - It uses the same radio and sound card. SARA FM's own modem steps aside
+    for the ping and comes back after, as for a Winlink VARA session.
+  - Not while a Packet session holds the KISS port, or a program is using
+    VerityRF.
+- New vara_ping.py.
+
+## v0.9.202 — Flex-style gauges, Auto narrow by default, a one-file installer
+
+K6IRF's list, 2026-12-12:
+
+- **Auto, VARA FM narrow is a fresh install's modem.** It is first in the
+  list. A saved setting is kept.
+- **The console window that opens with SARA-FM.exe is minimized at once**
+  (to the taskbar, without taking the focus). One started from a Command
+  Prompt belongs to that window and is left alone.
+- **SPEED for VARA:** the needle at the end stop was 0.9.199's
+  level-rate needle on a 3k scale. Since 0.9.200 the scale grows (3k, 6k,
+  12.5k, 25k), and since 0.9.201 the needle is delivered speed.
+- **New gauges in the style of FlexRadio's SmartSDR meters.** Dark panels,
+  a light scale, a segmented bar in Flex blue (or the colour of its zone:
+  S/N red/amber/green, RX level red past the clip point), a yellow peak
+  marker for the last frame, and the readout underneath. They are half the
+  height of the needle meters. The classic needles are under View > Gauges:
+  classic needles, and the choice is saved. The TX/RX/DCD/TCP lamps sit
+  two by two.
+- **The gauge title (SARA Setup) is in the title bar**, next to the version
+  ("SARA FM (sara-fm-0.9.202) — K6IRF Claremont"), instead of a line above
+  the gauges.
+- **"TX anyway" is no longer shown under the lamps.** The web page still
+  has it.
+- **One-file installer for volunteers: SARA-FM-Setup-<version>.exe.**
+  - build_exe.bat makes it when Inno Setup 6 (free) is on the build PC.
+  - It installs for the user only, so no administrator rights are needed.
+    It goes to %LOCALAPPDATA%\Programs\SARA FM and adds Start menu and
+    desktop shortcuts, plus "Start with Windows" if asked.
+  - A new version installs over the old one: a running SARA FM is closed,
+    and settings and logs are kept.
+  - The installed SARA FM brings the settings over at its first start, from
+    the newest unzipped SARA FM in Downloads, Desktop or Documents.
+  - VerityRF's engine goes in too (from a "verityrf" folder next to
+    build_exe.bat, or the VerityRF install), with its GPL source address,
+    so VARA FM works out of the box.
+- New test_install.py; installer\SARA-FM.iss.
+
+## v0.9.201 — SPEED in VARA mode is delivered speed, like SARA's
+
+The live SPEED needle in VARA mode showed VerityRF's speed-level rate, e.g.
+"(1) 566 bps": the rate while sending, not counting acknowledgements and
+turnarounds. SARA's SPEED is delivered throughput, so the two modems couldn't
+be compared on the same gauge. The needle now shows what got through,
+measured the same way as SARA's (each direction over 30 s, the faster
+shown). It is worked out from VerityRF's byte counts: sent = tx_bytes minus
+what still waits in its buffer, and received = rx_bytes. Both start again
+with each link. VARA's level and rate stay in the caption, e.g.
+"1,240 bps delivered · VARA lvl 3 (2400)". Checked against K6IRF's capture.
+
+## v0.9.200 — Auto: the VARA port is open the moment SARA FM starts
+
+K6IRF, 2026-12-12: a Winlink Express VARA FM session launches SARA FM and
+tries the VARA port at once. In 0.9.199 that port opened only after SARA's
+own modem had started, so Winlink Express reported "cannot open connection
+to VARA FM TNC command port". Now, in Auto, the VARA port opens first, and
+SARA's modem starts 1.5 s later, but only if no VARA program has come in.
+A VARA session that launched SARA FM goes straight to VerityRF, and a
+Packet session gets SARA as before.
+- **SPEED for VARA.** VARA FM runs to ~25 kbps, so the needle sat at SPEED's
+  3k end stop (K6IRF). The scale now grows to fit (3k, 6k, 12.5k, 25k) and
+  doesn't shrink while VerityRF runs. It goes back to SARA's 3k when VerityRF
+  stops.
+
+## v0.9.199 — Auto: the modem follows the Winlink session; no orphaned VerityRF
+
+K6IRF, 2026-12-12: Winlink Express's Packet and VARA FM sessions both
+auto-launch the same SARA FM. The Modem was set to SARA, yet the VARA
+session worked. It was talking to a VerityRF left running by an earlier SARA
+FM that had been ended from Task Manager. That VerityRF was on the sound card
+and PTT with nothing watching it, while the SARA FM on screen showed nothing.
+
+- **Auto modes** ("Auto: SARA, or VARA FM wide/narrow for a VARA session").
+  - SARA runs as usual on the KISS port, and SARA FM also listens on the
+    VARA port.
+  - When a VARA program connects (Winlink Express VARA FM session, Pat,
+    BPQ32), SARA FM's modem stops and VerityRF starts on an inner port
+    (VARA port + 10). The connections are passed through unchanged, and
+    the program's first commands wait in the connection, so nothing is
+    lost.
+  - When the program leaves, SARA comes back after 3 s, or VerityRF stays
+    if the program reconnects within that time.
+  - A VARA program arriving while something is on the KISS port is turned
+    away and logged: one modem per radio.
+  - If VerityRF stops by itself during a session, SARA FM goes back to
+    SARA.
+  - If the VARA port is taken, SARA FM says so once, keeps running SARA,
+    and takes the port as soon as it is free.
+- **VerityRF ends with SARA FM** on Windows (a job object), however SARA FM
+  ends.
+- **At start, SARA FM stops any VerityRF an earlier SARA FM left behind.** It
+  recognises those by the options SARA FM gives VerityRF, with the SARA FM
+  that started it gone. It then releases the PTT line in case that VerityRF
+  left it latched.
+  - Left alone: BPQ32's VerityRF, the VerityRF app's, and a second running
+    SARA FM's.
+- New vara_door.py; test_vara_door.py (K6IRF's orphan, VARA sessions through
+  the door).
+
+## v0.9.198 — VerityRF's live readings on SARA FM's gauges and lamps
+
+K6IRF's capture from VerityRF's status port showed what it sends: GET /events
+on 127.0.0.1:8320 is a stream of "status" events about four times a
+second. Each status event carries S/N, speed level and bps, the linked
+station, PTT, whether it hears VARA, and input level. (/api answers "not
+found".)
+
+- In VARA mode SARA FM follows that stream. It decodes only the status
+  events and skips the spectrum, which is ~100 kB/s.
+  - **TX/RX lamps:** TX lights while VerityRF keys the radio. RX lights
+    while it hears VARA.
+  - **RX LEVEL:** shows VerityRF's input level.
+  - **SPEED and S/N:** follow the link while one is up, e.g. "566 bps
+    VARA lvl 1 4I1JKA-10" and "S/N +18 dB". Between links, the last
+    session's figures stay held.
+  - **Web page:** its lamps follow too.
+- If the status port can't be reached, or asks for a token (its own
+  settings with status_bind beyond this PC), that is logged once. The
+  gauges then fall back to each session's summary when it ends.
+- VerityRF restarting: the stream reconnects.
+- test_vara_mode.py uses K6IRF's real stream (testdata/verityrf_events_k6irf.txt).
+
+## v0.9.197 — VerityRF in SARA FM's log and gauges; gateway setup
+
+DU3FS, 2026-12-11: VARA mode worked, but SARA FM's log and gauges stayed
+empty during VerityRF connections, and setting up VerityRF for BPQ32 on
+the gateway took an afternoon of hand-editing its settings file.
+
+- **VerityRF's activity is followed.** VerityRF 0.1.28 prints only its
+  start-up lines to its window; connects and sessions go to its activity
+  log file, which it names at start ("activity log <path>"). SARA FM now
+  reads that file as it grows (new lines only, through rotation, and the
+  last lines after VerityRF stops, before reporting the stop), so
+  connects, S/N and session summaries reach SARA FM's log, status line
+  and station report. A line seen in both the window and the file counts
+  once.
+- **Gauges.** While a VARA link is up, SPEED names the station; after
+  each session, SPEED holds that session's speed and S/N its average S/N.
+  Live readings wait on VerityRF's status port.
+- **Logs next to SARA FM's.** With "Use SARA FM's sound card and PTT",
+  VerityRF writes its logs to logs\verityrf, where a station report
+  finds them.
+- **Settings > Devices > Modem > "Set up VerityRF for a gateway...".**
+  - Copies verityrf.exe to C:\VerityRF.
+  - Finds the radio's sound card and RA-Board from what disappears and
+    comes back when its USB plug is pulled and put back. That avoids
+    guessing between "USB PnP" and "2- USB PnP", or 013a and 013c, and it
+    refuses when it can't tell.
+  - Writes %APPDATA%\verityrf\verityrf.toml in ASCII with DU3FS's working
+    settings: ports on this PC only, KISS port off, rig control server
+    off, PTT limited to 30 s. Any old file is kept as a .bak, and settings
+    it drops are named.
+  - Reads the file back through VerityRF (--print-config) and shows
+    BPQ32's ADDR ... PATH line.
+  - COM-port PTT is left to VerityRF's own settings, since its key for
+    the port is not known.
+- New verityrf_setup.py (logic) and verityrf_setup_window.py (window), with
+  test_verityrf_setup.py using DU3FS's real devices and file.
+
+## v0.9.196 — VerityRF's own rigctld server turned off
+
+Field (DU3FS, `verityrf.exe --no-config --print-config`, VerityRF 0.1.28):
+
+    [rig]
+    serve = true
+    serve_bind = "0.0.0.0:4532"
+
+By default VerityRF serves Hamlib's rigctld protocol -- which can key the
+transmitter -- on rigctld's own port 4532, on every network interface,
+with no password. `--bind 127.0.0.1` covers only the VARA and KISS ports,
+and there is no command-line option for this. A station keying by HAMLIB
+(an IC-7100 through rigctld) would also find VerityRF on rigctld's port.
+
+- SARA FM now starts VerityRF with VERITYRF_RIG_SERVE=false (VerityRF has
+  an environment variable for every configuration key). SARA FM never uses
+  that server.
+- DTR is `dtr`: the same output shows `serial_line = "rts"`, lowercase;
+  0.9.195 sent `DTR`.
+- Check VerityRF also runs `--print-env-vars` and says so if this VerityRF
+  doesn't know a setting SARA FM sets through its environment.
+- It flags VerityRF's own settings serving rigctld, and VerityRF's PTT
+  left at "host" (VerityRF keying nothing itself) against SARA FM's
+  RA-Board. An empty sound card setting there is "not set", no longer
+  reported as a different sound card.
+
+Also in that output, for anyone tuning a VARA link: TX level is
+`amp = 0.19` with `fm_drive = -5`; PTT lead `lead = 0.05` (50 ms -- a radio
+slow to key loses the start of each burst); `fm_retries = 2`.
+
+- vara_mode.py; test_vara_mode.py: 111 checks, the new ones from DU3FS's
+  --print-config verbatim
+
+## v0.9.195 — VARA mode uses SARA FM's sound card, PTT and a VARA port
+
+Field (DW1IRF, first try of 0.9.194): "I don't see the TCP Port, I still see
+KISS TCP Port -- is that where we change it, like 8300?" No: that is SARA
+FM's own KISS port for BPQ32, and 8300 there would put SARA FM on VerityRF's
+port. In 0.9.194 VerityRF's port lived in VerityRF's own settings.
+
+Then DU3FS ran VerityRF 0.1.28's --help, --list-devices and --list-hid. Its
+command line takes the port, the sound card and the PTT, so SARA FM can now
+hand them over from its own settings -- every option from that --help, none
+guessed at. Settings > Devices > Modem (and the phone page):
+
+- **VARA port** (default 8300): where Winlink Express, Pat or BPQ32 connect;
+  the data port is the next one. Not the KISS port.
+- **Use SARA FM's sound card and PTT for VerityRF** (on by default): VerityRF
+  is started with `--no-config` and SARA FM's settings. Untick it and
+  VerityRF uses its own, as in 0.9.194.
+- **Allow Winlink programs on other computers** (off by default): VerityRF's
+  ports have no password, and by default listen on every interface -- anyone
+  who could reach the PC could key the radio. SARA FM binds them to
+  127.0.0.1 unless this is ticked.
+
+What is passed: `--port`, `--bind`, `--kiss 0` (VerityRF's KISS off -- SARA
+FM's own is stopped in VARA mode, and BPQ32 must not find VARA broadcasts on
+its old port), `--status-bind 127.0.0.1`, `--new-client replace` (BPQ32
+restarted is not refused), `--ptt-max 30`, and:
+
+- **Sound card**: SARA FM's names matched against VerityRF's
+  `--list-devices`. PortAudio cuts Windows names at 31 characters
+  ("Microphone (USB PnP Sound Devic"); VerityRF has them whole. An exact
+  match, else one name a prefix of the other -- which still tells
+  "Microphone (USB PnP Sound Device)" from "Microphone (2- USB PnP Sound
+  Device)", DU3FS's two.
+- **RA-Board** by USB id (`--cm108 0d8c:013c`), which stays right when
+  Windows renumbers the sound cards. DU3FS's two boards are 0d8c:013a and
+  0d8c:013c, so each can be named. Two boards with the SAME id are refused
+  on Windows with a reason (a guess keys the other radio); on a Pi the
+  /dev/hidraw path tells them apart.
+- **RTS / DTR** as `--ptt serial --serial PORT`; DTR through
+  VERITYRF_PTT_SERIAL_LINE (VerityRF has an environment variable for every
+  configuration key, and no command-line option for the line).
+- **VOX**; **HAMLIB** as `--ptt rigctld --rigctld HOST:PORT`.
+- **CI-V** and **Pi GPIO** are refused, saying what to use instead:
+  VerityRF has neither.
+
+Anything that can't be handed over stops Start with one message listing
+what to change -- nothing half-configured goes on the air. Check VerityRF
+now also shows the exact command line VARA mode would use, or what stops it.
+
+- vara_mode.py, ptt.py (cm108_usb_ids), sara_pingpong.py, web_ui.py
+- test_vara_mode.py: 104 checks (26 new), the new ones written from DU3FS's
+  own --list-devices and --list-hid output
+
+## v0.9.194 — VARA mode: VARA FM through the VerityRF engine
+
+Field (DW1IRF -> 4I1JKA-10, 2026-12-11): VerityRF, an open-source modem
+compatible with VARA FM, sent the same five test messages that take SARA FM
+5:50 in 4:47. SARA FM's fixed cost per session is SMALLER (about 29 s
+against 41 s); after that VARA moves data about three times faster (about
+5,000 bps against 1,570 bps), because it sends large blocks between
+turnarounds where AX.25 turns round every 7 frames. And with it a station
+reaches every one of PAREDN's 28 VARA FM gateways at that speed without any
+gateway changing.
+
+Settings > Devices > Modem (and Modem on the phone page's Setup):
+
+- **SARA** -- as before.
+- **VARA FM wide (VerityRF)** / **VARA FM narrow (VerityRF)** -- Start runs
+  VerityRF's engine (`verityrf --fm wide|narrow`) instead of SARA FM's own
+  modem. Winlink Express, Pat or BPQ32 connect to VerityRF's VARA ports, as
+  set in VerityRF.
+
+One radio, one sound card, one modem: switching stops one completely before
+starting the other, and waits for a Winlink session to end first. In VARA
+mode SARA FM's own modem, Chat, Terminal and Ping are off (Chat holds
+messages and sends them when the station is next heard, as it always has);
+Test PTT refuses, since VerityRF has the radio.
+
+What SARA FM does for VerityRF:
+- **Finds it**: the location in Settings, else next to SARA FM, in a
+  `verityrf` folder there, on the PATH, or where VerityRF installs.
+- **Logs it**: everything it prints goes into SARA FM's log and so the
+  station report, each session summarised ("session with DW1IRF: sent
+  5572 B, received 88 B in 0:48 (943 bps, S/N 16.6 dB)"); a chatty engine
+  is limited to 30 ordinary lines per 10 s, interpreted lines always shown.
+- **Watches it**: if it quits by itself, the radio is released and it is
+  started again after 5 s -- 3 times in 10 minutes, then left stopped and
+  said so, never a loop.
+- **Releases the radio after it** (ptt.release_line). On Windows VerityRF
+  is terminated, never sent Ctrl-Break: it runs without a console, and a
+  Ctrl-Break aimed at a process group not on the caller's console can reach
+  every process on that console -- SARA FM itself when run from a Command
+  Prompt, or the build's test run. Terminated, VerityRF cannot release its
+  PTT; a CM108 latches the line.
+  SARA FM sends the release, before anything can key the radio again --
+  RTS/DTR with both lines low before the port opens, as in 0.9.193. With two
+  RA-Boards and none chosen it does not guess (the other could be VARA FM's
+  radio on a gateway).
+- **Check VerityRF** (Settings > Devices, and the phone page): runs
+  VerityRF's own `--help`, `--print-config`, `--list-devices` and
+  `--list-hid` into the log, and flags clashes: VerityRF's KISS port on SARA
+  FM's (BPQ32 would attach to the wrong modem), a different sound card, a
+  different way of keying the radio.
+
+What it deliberately does NOT do yet: write VerityRF's configuration.
+VerityRF keeps its own (sound card, PTT, ports), set once in its own app.
+Its configuration keys are not all published, and a guessed PTT or port key
+is how a radio stays keyed or BPQ32 ends up on the wrong modem. A station
+report with Check VerityRF in it shows every key; generating VerityRF's
+configuration from SARA FM's settings follows from that.
+
+VerityRF is not part of SARA FM: download "the modem without the app" from
+verityrf.com (Windows, Linux x86_64 / arm64 / armv7) and put it in a folder
+called `verityrf` next to SARA FM.
+
+- vara_mode.py (new), ptt.py (release_line), sara_pingpong.py, web_ui.py,
+  build_exe.bat (--hidden-import vara_mode, tomllib)
+- test_vara_mode.py (new): 78 checks, the engine run as a REAL process -- a
+  fake that prints DW1IRF's activity log and then stops politely, refuses
+  to (terminated), or crashes. It runs through Python itself, the same on
+  Windows and Linux (the first build of this release used a /bin/sh wrapper,
+  which Windows cannot run, and the test run stopped the build).
+
+## v0.9.193 — a PTT release that failed is never abandoned
+
+Field, three stations in one week:
+
+- DW1IRF (Windows, 0.9.188): the RA-Board dropped off USB and came back
+  under a new name -- the sound card went from "7- USB Audio Device" to
+  "3- USB Audio Device". For seven minutes every PTT release failed with
+  "RA-Board/CM108 not present on USB" while the radio stayed keyed on
+  144.400, a frequency shared with voice nets.
+- DW3IRF (Pi, handheld) and DW1IRF again: "Whenever we change interface,
+  the first time we ping or send test ptt, the PTT would stick, the TX is
+  red and would stay red even if I Stopped the app."
+- The Pis' libusb-backed CM108s, which take a 5-byte PTT report, not 8.
+
+A CM108 LATCHES its PTT line inside the chip. Once a release report fails
+to arrive, nothing clears it -- not stopping SARA FM, not closing it --
+except another report that does arrive, or pulling the plug. So every path
+that can lose a release has to keep trying until one gets through, and
+there were five that gave up:
+
+1. **The board renumbered.** The reopen insisted on the old USB path, which
+   no longer existed, so the release could not succeed until a restart.
+   New: ptt.follow_renumbered. A board is followed to its new path only
+   when nothing else can explain the change -- exactly one known path
+   vanished (ours) and exactly one new one appeared. A two-board gateway
+   with both boards renumbered at once is NOT guessed at: the other board is
+   VARA FM's radio, and releasing it could cut VARA off mid-transmission,
+   keying it would be worse. Logged when it happens.
+2. **CM108PTT.close()** wrote a fixed 8-byte release, which the libusb
+   interfaces refuse, and the refusal skipped closing the handle too. It
+   now sends the length the interface accepted, and always closes.
+3. **Stop.** PTTController.close() threw the device away even when its
+   release had just failed, and the app's PTT watchdog -- the only retry --
+   only ever looked at the RUNNING modem's PTT, which no longer existed. A
+   controller whose release failed is now kept (App._adopt_stuck_ptt) and
+   the watchdog runs whether SARA FM is started or stopped. A serial port is
+   still closed -- a Windows COM port is exclusive, and holding it would stop
+   the restarted modem from opening it -- and a retry reopens it just long
+   enough to release, with RTS and DTR set low BEFORE the port opens so the
+   retry itself never keys the radio.
+4. **Test PTT** with SARA FM stopped opened its own controller and dropped
+   it even when its release failed: radio keyed, nothing retrying, nothing
+   in the log. It is now handed over the same way. It also used the board
+   list from the last Detect; after a swap it follows the board, or -- if
+   the boards can't be told apart -- re-detects and asks rather than testing
+   whichever board happens to be first.
+5. **The TX lamp** went DARK when a release failed (the key-down clears it
+   either way) and froze when SARA FM stopped. It is now lit whenever a
+   release is owed, stopped or not. Red means the radio may be on the air.
+
+When a stuck line belongs to the radio the restarted modem now holds, the
+release goes through the modem (PTTController.force_release, under its own
+lock, never while it is transmitting) instead of through a second handle to
+the same board, which could cut off its next key-up.
+
+What this does not explain is why the release fails in the first place on
+the first ping after an interface swap -- the Pi case has no log yet. What
+it does guarantee is that SARA FM keeps trying, says so every 15 s, and
+lights the lamp until it gets through.
+
+- ptt.py, sara_pingpong.py
+- test_offline.py: +35 checks, each written from a field log above and each
+  confirmed to fail on 0.9.192
+
+## v0.9.192 — the Terminal, on the phone
+
+Field (DW1IRF): "I had the chance to test our Terminal that is built-in on
+our SARA FM. We need to add this also in the PI version."
+
+A Pi gateway has no screen; it is worked from a phone. The SARA Terminal was
+a Tk window, and term_window.py subclasses tk.Toplevel -- so importing it at
+all needs tkinter, which a headless Raspberry Pi OS Lite install does not
+have. The phone page could not have reached the terminal even to ask.
+
+Everything that is not a widget moved to the new term_core.py: which station
+to connect to, the terminal's own callsign, the settings file, and a
+HeadlessTerminal that owns the ax25_term.Session and keeps its text in a
+list. term_window.py now IMPORTS those rather than keeping its own copies --
+two copies of a rule drift apart, as the webmail's photo-shrink ladder did
+while both files carried a comment saying they were identical on purpose.
+
+The phone page gains a Terminal tab beside Chat: the terminal's callsign,
+the station to connect to with the previous ones offered, Connect,
+Disconnect, the output, and a line to send. The refusals come back as text
+for the phone to show -- a sysop on a hilltop with only a handset needs to
+be told that the terminal wants its own SSID, not left guessing why nothing
+happened.
+
+Details that took the thought:
+
+- Lines arrive in whatever chunks the frames bring, so a line split across
+  two frames is held until its newline rather than shown as two.
+- Polling does not consume. A gateway can have two phones and a laptop
+  watching it, and "give me what is new" per connection would mean whichever
+  polled last had stolen the lines from the others. The whole buffer goes
+  every poll, capped at 400 lines; the buffer itself caps at 2000, so a
+  terminal left connected overnight does not grow until the Pi notices.
+- The session is ticked from the app's existing 100 ms poll. Without that it
+  would connect and then sit there: T1 never fires, an unacknowledged frame
+  is never resent, and a dead peer is never given up on. A failing tick is
+  caught, because an exception there would stop the modem's own polling and
+  not just the terminal's.
+- The settings key is "my_call", which is what term_window.py has always
+  written. The first draft here used "mycall" and would have silently
+  ignored the terminal callsign every existing station has saved.
+
+One correction while looking: Chat was reported missing from the phone too,
+but it has a tab there and always has. The likely confusion is the webmail
+on port 3000 against SARA FM's own page on 8090 -- two different programs,
+and only the second has Chat and now the Terminal.
+
+- term_core.py (new), term_window.py, web_ui.py, sara_pingpong.py
+- test_offline.py: +32 checks, including that term_core imports with tkinter
+  made unavailable -- the whole point of the split
+
+## v0.9.191 — a failure that says what to do about it
+
+Field (DU2UXH): "HAMLIB ba dapat kong i select as PTT?" -- should he pick
+HAMLIB? He had, and the station refused to start:
+
+    Could not start SARA FM
+    PTT (HAMLIB): timed out
+
+True, and useless. HAMLIB does not key a radio itself; it talks to rigctld,
+a separate program from the Hamlib package that has to be installed and
+running first. He had not installed it, so SARA FM waited two seconds for a
+connection that was never going to come. Nothing in "timed out" says any of
+that, and nothing says he had a better option already in the list.
+
+The failure now reads:
+
+    No rigctld at 127.0.0.1:4532 (connection refused). HAMLIB keys the radio
+    through rigctld, a separate program from the Hamlib package, which has to
+    be installed and running first. For an Icom you do not need it: choose
+    PTT = CI-V instead, set the radio's CAT port as the serial port, pick the
+    radio, and SARA FM keys it itself.
+
+Refusing to start stays as it was. A station whose PTT cannot work should
+say so loudly rather than come up and silently never key -- that is the
+failure that cost this project a night, and the whole reason CI-V exists.
+
+- ptt.py
+- test_offline.py: +3 checks
+
+## v0.9.190 — CI-V keying, with nothing else to install
+
+v0.9.189 gave the CAT-only radios a way to key, through rigctld. It works,
+but it asks every such operator to install Hamlib and keep a second program
+running beside the modem. On a volunteer network that is a poor trade for
+what is, on the wire, four bytes of payload.
+
+So SARA FM now speaks CI-V itself. Pick CI-V as the PTT method, choose the
+radio, and key:
+
+    FE FE 88 E0 1C 00 01 FD    transmit
+    FE FE 88 E0 1C 00 00 FD    receive
+
+The radio is chosen from a list of Icom's default addresses -- IC-7100,
+IC-7300, IC-9700, IC-705, IC-7610, IC-7851 -- so nobody has to look up hex.
+A radio not listed, or one whose address has been changed in its menu, takes
+a bare hex address instead. Anything unreadable is REFUSED rather than
+guessed at: a wrong address on a CI-V bus keys somebody else's radio.
+
+It reuses the serial port field already there, because the CI-V port is the
+same CAT port the operator's other software uses -- a second port field
+would be one more thing to get wrong. The speed must match the radio's own
+CI-V menu setting; 19200 is the default here, which is what DU2UXH's UZ7HO
+uses on his IC-7100.
+
+One deliberate restraint: with CI-V selected, RTS and DTR are NOT driven.
+The RTS/DTR methods set both low on open; CI-V leaves them where they are,
+because on some interfaces one of those lines is wired to something and
+moving it would be a side effect nobody asked for.
+
+HAMLIB stays. It covers the radios that are not Icom, and anyone already
+running rigctld for other software.
+
+Tested against a fake serial port, checking the exact bytes written on key
+and release, that the baud reaches the port, and that neither handshake line
+is touched. NOT yet tested against a real radio -- DU2UXH will be the first.
+If it does not key, the thing to check is the CI-V address and that the
+speed matches the radio's menu.
+
+Two checks written for v0.9.189 failed on this change and were right to:
+both matched exact source text -- "PTT_PIGPIO, PTT_HAMLIB)" and the engine
+signature's last line -- and inserting CI-V into the middle of those lists
+broke the match while the code was entirely correct. They now parse the
+tuples out of the source and test membership, so the next method added will
+not break them. The same was done to the two CI-V checks written beside
+them, before they could go stale the same way.
+
+- ptt.py, sara_pingpong.py, web_ui.py
+- test_offline.py: +25 checks, 4 made robust (1119 total)
+
+## v0.9.189 — Test PTT was fighting the modem for the port
+
+Field (DU2UXH, Windows, 0.9.185): "sinubukan ko lahat ung option under PTT"
+-- every PTT option tried, none keyed, while the same radio keyed fine under
+UZ7HO, VARA HF and VARA FM. His log settled it:
+
+    Testing PTT via RTS on COM8 for 2s...
+    PTT test failed: RuntimeError: Cannot open COM8: could not open port
+    'COM8': PermissionError(13, 'Access is denied.', None, 5)
+
+Nothing was wrong with his radio, his cable or his settings. The engine
+opens the PTT controller when it starts -- `start()` does it FIRST and
+refuses to start if it fails -- and holds it until it stops. A COM port on
+Windows is exclusive. Test PTT opened its own second controller, described
+in its docstring as "independent of Start/engine", so it asked Windows for a
+port SARA FM itself already held, and was refused.
+
+His log shows the trap closing twice. He set COM8, the engine took it, the
+test was refused. He changed to COM9; the log shows "Restart from Settings >
+Devices", the engine took COM9, and the test was refused again. Each time he
+corrected the port, the modem grabbed it first. From the operator's side
+that is indistinguishable from PTT being broken outright, which is why he
+worked through every method in the list.
+
+On Linux a second open of the same tty usually succeeds, nothing setting
+TIOCEXCL, which is why a year of Raspberry Pi work never showed it. It needed
+Windows and a serial method together.
+
+Test PTT now uses the running modem's own controller when the engine is up
+and the selected method matches, and only opens one of its own when nothing
+is running. A live Winlink session is left alone rather than keyed over. A
+mismatched method still opens a fresh controller -- keying the engine's
+CM108 because the operator had selected RTS would test nothing and could
+leave the radio keyed.
+
+Worth noting for anyone on 0.9.185 or earlier: the modem's own keying was
+never affected. An ordinary Ping transmits correctly. Only the test button
+failed.
+
+### also in v0.9.189 — CAT keying, for the radios with no line to key
+
+HAMLIB is now offered as a PTT method. ptt.py has spoken rigctld since it was
+written -- open a TCP connection, send "T 1" to key and "T 0" to release --
+but it was never in the method list, so the capability sat in the file
+unreachable. This release is only about making it reachable; the keying code
+itself is untouched.
+
+It appears in the PTT list on the desktop window and the phone page, with a
+host and port beside the serial port and GPIO fields (127.0.0.1 and 4532 by
+default). Test PTT names what it is keying, so a wrong port shows up before
+going on the air.
+
+Why it is worth having: some radios key only by CAT command. The IC-9700 and
+IC-705 are commonly set up that way, and operators who have the radio but not
+a CM108 interface have had nothing to select. Where the hardware is available
+a CM108 interface keying the PTT line remains the better answer and is what
+the rest of the PAREDN fleet uses -- it needs no rigctld running, which on
+Windows means installing Hamlib, one more moving part on a station.
+
+NOT a diagnosis of any particular radio. This began with DU2UXH reporting the
+serial port not keying an IC-7100, and an early reading of Icom's "Tips for
+the USB Port Settings" -- which scopes its RTS/DTR section to the IC-7300 and
+IC-7851 -- suggested the 7100 could not key that way at all. Max then
+reported that the same setup keys fine under UZ7HO, VARA HF and VARA FM, so
+that conclusion was wrong or at least incomplete, and his problem is still
+open. A likelier cause is that only one program may hold a COM port at a
+time. Nothing here should be read as a statement about what an IC-7100 can
+do.
+
+Six places had to change, and missing any one would have left a setting that
+looks present and does nothing:
+
+- the import and the two method lists, desktop and phone
+- the host and port fields, and the kwargs built from them
+- saving and loading them
+- the accepted-on-load list -- without the method there, a station would come
+  back from a restart silently switched to VOX, not keying, with nothing to
+  say why
+- `_engine_sig`, so a changed host reopens PTT instead of sitting in the
+  settings until someone restarts by hand
+
+Tested against a fake rigctld on a loopback socket, checking the bytes on the
+wire: "T 1" on key, "T 0" on release. And rigctld not running raises rather
+than failing quietly -- a station whose PTT silently does nothing is worse
+than one that will not start.
+
+- ptt.py unchanged, sara_pingpong.py, web_ui.py
+- test_offline.py: +15 checks
+
+## v0.9.188 — which version is that station running?
+
+"Can we add a way to know the version when we Ping on another stations
+Gateway or User?"
+
+Yes, and one constraint shaped the whole design. `is_pingpong()` refuses a
+ping whose flag byte carries a bit it does not recognise -- it does not
+ignore the bit, it stops seeing the frame as a ping at all. Every gateway
+runs in bridge mode, where that check applies. So a new "tell me your
+version" flag on an ORDINARY ping would make every gateway older than this
+release stop answering: 28 working stations that look dead.
+
+Making the PONG longer instead is worse. The parser validates by exact
+length, so an older station rejects a longer reply outright and the ping
+appears unanswered.
+
+So the version is asked for by its own button, never by an ordinary ping.
+Against a station on 0.9.188 or newer you get the version. Against an older
+gateway you get silence -- and because an ordinary Ping to the same station
+still works, silence is a reliable answer rather than a mystery. The log
+says so before the probe goes out.
+
+Ordinary pings and ordinary PONGs are byte-for-byte what they were. The
+tests check that explicitly, by re-creating the OLD parser's rules and
+confirming it still accepts both.
+
+On the wire: `PING_FLAG_VERSION = 0x04`, and a PONG that was asked carries
+four more bytes -- major, minor, and the patch as two bytes. Two bytes for
+the patch because this number moves several times a day and one byte would
+have overflowed within weeks. The version goes last, so the lengths stay
+unambiguous: base+6 with no carrier figure, base+7 with one.
+
+A station that answers the probe WITHOUT a version is reported as older than
+0.9.188 too -- that happens outside bridge mode, where an unknown flag bit
+is tolerated and the ping is answered normally.
+
+The answer is remembered in memory only, never written to the settings file:
+a version is a fact about what is running right now, and a stored number
+would go stale the moment that station updates.
+
+Two existing checks had to change, and the reason is worth recording. Both
+asserted that "an unknown flag bit is not a ping", and both used 0x04 to
+mean "unknown" -- which is PING_FLAG_VERSION from this release on. They were
+suddenly asserting the opposite of what they meant, and they failed, which
+is the good outcome. They now DERIVE the lowest unknown bit from
+_PING_FLAGS, so the next flag added cannot quietly invert them the way this
+one did, and a companion check confirms every flag we do know is accepted.
+
+- protocol.py, sara_pingpong.py, web_ui.py (a Version button on the phone page)
+- test_offline.py: +33 checks, 2 fixtures derived rather than written
+  (1068 total)
+
+## v0.9.187 — a station writes down what it settled on
+
+A gateway's audio is only ever as good as the last time somebody AT that
+gateway ran Auto-Tune. A user tuning TO it tunes their own station and
+leaves the gateway untouched, which is the right way round: the gateway is
+the fixed reference. But nothing recorded what the reference was set to.
+
+So when a gateway's own levels drift -- a connector going high-resistance, a
+nudged trimmer, a radio swapped out -- every station that tunes against it
+dutifully matches a reference that is wrong, the whole network stays
+self-consistent while being off, and no log anywhere says so. The 28-gateway
+fleet has no way to notice.
+
+The numbers needed to notice already pass through the end of every tune.
+They were simply thrown away. Now they are written to `paredn_baseline.txt`
+next to the settings: when, callsign, version, whether this station is a
+gateway, the peer, the status, the RX level settled at and the gain it took,
+whether that is inside the target window, the TX level, the data-carrier
+figure measured at the peer, what the peer reported hearing, and whether our
+own input was clipping.
+
+No new transmissions. Nothing is changed. `baseline.py` holds no setter at
+all -- a station that quietly re-tuned itself and did not say so would be far
+harder to trust than one that did not change, and on a mountaintop site an
+automatic change that goes wrong is a station off the air.
+
+A second tune against the same station is compared with the first, and a
+notable change is said out loud in the log rather than left in a file for
+somebody to find:
+
+- RX gain up or down 6 dB or more -- "the same path needs more gain than it
+  did: check the audio lead and both plugs". This is the loose speaker jack
+  from DW3IRF, caught by a number instead of by noticing that nobody has
+  connected in a while.
+- TX level moved 10 points or more.
+- Data carriers 4 dB worse -- "this path will run slower", with the reminder
+  that the figure is measured at the far end, so their receive side counts
+  as much as our transmit side.
+- The peer hearing us 6 dB worse -- and pointedly NOT a suggestion to touch
+  a level, because no knob changes S/N; that is antenna, feeder, or
+  interference.
+
+Smaller changes say nothing at all. A file that comments on every 1 dB
+wobble teaches people to stop reading it.
+
+The comparison is against the same peer only, and only against a tune that
+succeeded. The gain a path needs IS the path: +12 dB to one station and +34
+to another is two different distances, not drift.
+
+Details worth keeping:
+
+- The file is capped at 60 records, oldest dropped, so a station that tunes
+  daily does not grow a file for ever.
+- An unknown key in the file is preserved rather than dropped, so an older
+  version rewriting a newer file cannot destroy history.
+- Recording is wrapped: a read-only file logs a note and the tune finishes.
+  A station that would not finish tuning because bookkeeping failed would be
+  a bad bargain.
+- `--hidden-import baseline` added to build_exe.bat. The module is imported
+  lazily inside the method, so PyInstaller cannot find it by following
+  imports, and the Windows build would otherwise ship without it and fail
+  only at run time on a gateway. `fec_cc` is in that list for the same
+  reason; a test now checks the line is there.
+
+Three mistakes of my own, caught before this shipped and worth recording
+because each would have failed only when a tune finished: `datetime` used
+but never imported in sara_pingpong.py, `_settings_path()` called with an
+argument when it takes none, and `callsign_var` for what the file calls
+`call_var`.
+
+Nothing collects these files yet. That is the next piece, and the plain
+`key=value` shape is deliberately the same as the Windows watchdog's health
+file so that one collector can read both.
+
+- baseline.py (new), sara_pingpong.py, build_exe.bat
+- test_offline.py: +33 checks (1035 total)
+
+## v0.9.186 — the Mail button landed on a login screen
+
+Field (DW3IRF, from a phone): "when I use the MAIL link from the SARA FM it
+goes to the login and not directly to the webmail that is already logged in."
+
+Two causes, both in the one line that builds the link.
+
+It pointed at `/`, which is the webmail's chooser page -- Welfare form or
+Operator console -- not the console. So even when nothing was wrong, the
+operator had to pick "Operator" before reaching any mail.
+
+And the link had no window name. The webmail keeps who you are in
+`sessionStorage`, which the standard scopes to ONE tab, so a tap that landed
+in a fresh browsing context was a stranger to the webmail signed in in
+another tab, however recently. A NAMED target is reused by the browser
+instead: after the first sign-in, Mail returns to that same live tab, still
+signed in, and the radio page stays open behind it -- which an operator
+mid-session wants anyway.
+
+`rel="noopener"` must not be added to that link. It forces a new browsing
+context every time, which is exactly the behaviour being fixed here. The test
+asserts its absence for that reason.
+
+What was deliberately NOT done: reuse BPQ32's own session so no sign-in is
+needed at all. Five builds of the webmail tried that -- its cookie, then its
+session key, then watching BPQ honour that key -- and the last two passed in
+testing and then failed on the real node, because BPQ rotates its key every
+few seconds. The webmail side of this is handled in its own 1.31.3, which
+moves the operator's credentials to `localStorage` so every tab on the device
+shares one sign-in.
+
+- web_ui.py: the Mail link's href gains `/operator`; the anchor gains
+  `target="paredn-webmail"`.
+- test_offline.py: +2 checks (1002 total).
+
+## v0.9.185 — the Pi manual catches up with the Pi
+
+Documentation only. No code changed, so a station running 0.9.184 has nothing
+to gain by updating; the version is bumped only so the two source packages
+can be told apart.
+
+`docs/RASPBERRY_PI.md` had fallen a long way behind the scripts it describes.
+
+It opened with **"Status (0.9.101): runs on a Pi 4; not yet used on the
+air"** — written when that was true, and still there after DW3IRF had spent
+days passing real Winlink traffic. A volunteer reading it would reasonably
+conclude the Pi route was a laboratory experiment.
+
+Worse, `pi/paredn-setup.sh` was not mentioned anywhere — not in this file, not
+in `README.md`, not in `QUICKSTART_GATEWAY.txt`. The manual instead walked a
+new station through installing LinBPQ by hand and then said:
+
+> Edit `~/linbpq/bpq32.cfg` and fill in every `CHANGEME`: passwords, alias,
+> locator.
+
+That is precisely the hand-editing the wizard exists to abolish. The answers
+belong in `/etc/paredn/station.conf` and every config is generated from them;
+`install_linbpq.sh` has been printing "Do NOT edit it by hand" for some
+versions now, while the manual next to it said the opposite. Hand-editing a
+generated file loses the edit at the next regeneration, and hand-typing
+passwords into a config is where passwords go wrong.
+
+So the guide now leads with `paredn` → **Install everything**, documents what
+the wizard asks and every file it writes, and keeps `install_pi.sh` as the
+modem-only route for someone who already has a node or is using Pat.
+
+Also added, all of it from the field rather than invented:
+
+- the one-uplink rule from 0.9.184 itself, which is an install-time decision
+  and so belongs in the install guide: a client station has **one** forwarding
+  partner, its home BBS, and the mail page's dropdown does not come from that
+  answer
+- **transmit fine, receive dead** as its own troubleshooting row, with "check
+  the cable and the jacks before the mixer". DW3IRF lost receive entirely to a
+  loose plug on the radio's speaker output while every mixer reading looked
+  healthy — the software path had been fine throughout
+- the card number is whatever `arecord -l` says and is often not 1; a wrong
+  `amixer -c N` answers `invalid card` and nothing else, which reads like a
+  dead interface. The examples use card 3, as on DW3IRF
+- a note that a large digital RX gain means the interface's own `Mic` is too
+  low, and raising it and re-tuning is the better place to make up the level
+- "is the modem even running?" before any audio diagnosis, since a service
+  sitting `inactive (dead)` makes every symptom look like hardware
+- what the self-test actually checks, which is the quickest route out of most
+  new-install trouble
+- BBS versus Gateway on the mail page: a packet address sent through a gateway
+  goes out and comes back as an error
+- the transfer bar measures the compressed size, which is what goes on the air
+
+One correction to a claim this project has repeated to the operator: the two
+Pi shell tests reported as failing (`test-versionline.sh`,
+`test-handover-installs.sh`) were never broken. They were being run as root,
+and `paredn-menu.sh` rightly refuses to run as root, so the menu printed its
+refusal instead of a version line and every assertion compared against an
+empty string. Run as an ordinary user the Pi suite is **171 passed, 0
+failed**. There was nothing to check on real hardware.
+
+## v0.9.184 — a client station is not a BBS
+
+Field (DW1IRF-5, 2026-12-02): "I also noticed in the Outbox 4 duplicate mails
+for other stations... Like the PI station is running like a BBS and not a
+standalone client station."
+
+He was right, and the webmail's `/outbox` proved it in one line:
+
+    DV1UK  msg 74 bbs 2      DX1FLR  msg 74 bbs 3
+    DX1CW  msg 74 bbs 5      DX1PAR  msg 74 bbs 4
+
+One message — a bulletin — queued to four partners at once. His
+`linmail.cfg` showed why: every partner carried
+
+    ATCalls = "PHL"
+    HRoutes = "PHL.ASIA"
+
+Four entries each saying *I will carry anything bound for the Philippines*.
+The bulletin was addressed to `ALL@PHL`, so all four claimed it, and it would
+have gone on the air four times.
+
+That is correct behaviour for a BBS, which is choosing between neighbours it
+can relay through. It is wrong for a client, which has exactly one uplink —
+its home BBS — and relies on that station to route onward. That is what the
+hierarchical address is for.
+
+`gen_linmail_partners` now writes the area routing on the **home BBS alone**.
+Every other partner keeps `TOCalls`, so mail addressed to that station still
+forwards straight there, and claims nothing else.
+
+Both fields had to move, because they catch different mail: `ATCalls` is the
+`@BBS` a bulletin is addressed to, `HRoutes`/`HRoutesP` the hierarchical
+route of a personal address (`k9abc@dx1prd.ncr.luz.phl.asia`). Blanking one
+and leaving the other moves the duplication rather than stopping it — the
+first pass at this advice did exactly that.
+
+A guard, because the opposite failure is worse and silent: if `HOME_BBS` is
+blank, or names a station that is not in the partner list, the first partner
+takes the routing. A station where nothing claims its area has nowhere to
+queue packet mail for other stations, and nothing reports it — the message is
+written, accepted, and simply never leaves.
+
+Setup now offers the home BBS as the default answer to "Forwarding partners",
+rather than inviting a list. Pressing Enter gives a correct client station.
+This costs nothing in reach: since webmail v1.25.1 the mail page's dropdowns
+come from `paredn-stations.json`, so every PAREDN station is listed and
+callable whether or not it has a forwarding entry.
+
+Existing stations are untouched — `apply_configs` never overwrites an
+existing `linmail.cfg`, because LinBPQ owns that file and rewrites it as it
+runs. A station already showing this needs the three fields cleared by hand
+in Mail Mgmt > Forwarding, or those partners removed.
+
+Also in this release, from the DU3FS-10 session of 2026-11-30:
+
+* The self-test read the wrong entry's connect script when checking RMS
+  forwarding, and its bad-callsign guard did not split on the `|` separators
+  BPQ saves scripts with. Two false FAILs on a correctly configured station.
+* `_buffer_hint` judged the receive buffer by what the device **granted**
+  rather than what was **asked** for, so the CM108 on a Pi — which refuses
+  the large buffer and grants 2048 frames — was advised to fix a problem it
+  did not have.
+* The "Windows or the sound driver" advice no longer appears on a Pi.
+
 ## v0.9.183 — promote and demote on the same standard
 
 Field (DV1UK -> DW1IRF, 2026-12-01), the first run on v0.9.182: "This version

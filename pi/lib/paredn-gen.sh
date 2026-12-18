@@ -146,6 +146,7 @@ PORT
  KISSOPTIONS=ACKMODE
 $( [ "$profile" = "portable" ] && printf ' DIGIFLAG=1\n DIGIPORT=1\n' )
 ENDPORT
+$(gen_vara_port)
 
 ; --- Telnet / web: node pages and BPQ WebMail ---
 PORT
@@ -177,6 +178,31 @@ CFG
     case "$profile" in
         portable|gateway) printf 'APPLICATION 2,CHAT,,%s\n' "$chat" ;;
     esac
+}
+
+# 0.9.225: LinBPQ's VARA FM port -- SARA FM's VARA port, where Auto runs
+# PAREDN's VerityRF for each call LinBPQ makes (on call), so Webmail reaches the
+# VARA FM gateways too. Only once VerityRF is built (pi/build_verityrf_pi.sh),
+# or when station.conf says VARA_ENABLE=1; VARA_ENABLE=0 leaves it out.
+# LinBPQ stays connected to it; SARA FM answers until a call is made.
+gen_vara_port() {
+    local want
+    want="$(conf_get VARA_ENABLE auto)"
+    if [ "$want" = "auto" ]; then
+        [ -x "$(conf_get SARA_DIR "$HOME/sara-fm")/verityrf/verityrf" ] && want=1 || want=0
+    fi
+    [ "$want" = "1" ] || return 0
+    cat <<VARA
+
+; --- VARA FM: SARA FM's VARA port (Auto starts VerityRF for each call) ---
+PORT
+ PORTNUM=2
+ ID=VARA FM (VerityRF)
+ DRIVER=VARA
+ CONFIG
+ ADDR 127.0.0.1 $(conf_get VARA_PORT 8300)
+ENDPORT
+VARA
 }
 
 # gen_webmail_config > file
@@ -395,6 +421,33 @@ gen_is_home_bbs() {
     [ -n "$home" ] && [ "$(printf '%s' "$call" | tr '[:lower:]' '[:upper:]')" = "$home" ]
 }
 
+# 0.9.184: which ONE partner carries the area routing (ATCalls / HRoutes).
+#
+# The home BBS when it is in the partner list, and the first partner when it
+# is not. Never none: a station with no partner claiming its area has nowhere
+# to queue packet mail for other stations, and that failure is silent -- the
+# message is written, accepted, and simply never leaves.
+#
+# Printed as a bare uppercase base callsign so it can be compared with the
+# calls the partner loop has already stripped of their SSIDs.
+gen_routing_partner() {
+    local list item call home first=""
+    list="$(conf_get FORWARD_PARTNERS '')"
+    [ -n "$list" ] || return 0
+    home="$(conf_get HOME_BBS '' | cut -d. -f1 | cut -d- -f1 | tr '[:lower:]' '[:upper:]')"
+    local IFS=,
+    for item in $list; do
+        call="${item%%:*}"
+        call="$(printf '%s' "$call" | tr -d '[:space:]' | tr 'a-z' 'A-Z')"
+        case "$call" in RMS*|'') continue ;; esac
+        call="${call%%-*}"
+        [ "$call" = "$(conf_get CALLSIGN)" ] && continue
+        [ -n "$home" ] && [ "$call" = "$home" ] && { printf '%s' "$call"; return 0; }
+        [ -z "$first" ] && first="$call"
+    done
+    printf '%s' "$first"
+}
+
 gen_linmail_partner_count() {
     gen_linmail_partners users | grep -c '^  [A-Z0-9]* = ' || true
 }
@@ -407,14 +460,38 @@ gen_linmail_partner_count() {
 # not call it. Each partner now gets both halves: a user record marking it a
 # BBS, and a forwarding entry with a connect script for its SSID.
 #
-# Each entry carries the area from this station's H-route (NCR.LUZ.PHL.ASIA
-# -> PHL) in ATCalls, which is what makes a bulletin to ALL@PHL queue to it.
+# The area routing -- ATCalls and HRoutes -- goes on the HOME BBS ONLY.
+#
+# 0.9.184, field (DW1IRF-5): every partner used to carry the area from this
+# station's H-route (NCR.LUZ.PHL.ASIA -> PHL) in ATCalls, and "$area.ASIA" in
+# HRoutes. On a station with four partners that means four entries each
+# saying "I will carry anything bound for the Philippines" -- so one bulletin
+# to ALL@PHL was queued four times and went on the air four times. He found
+# it as "4 duplicate mails... like the PI station is running like a BBS and
+# not a standalone client station", which is exactly what it was.
+#
+# That is correct for a BBS, which is choosing between neighbours it can
+# relay through. A client has one uplink: its home BBS, which routes onward.
+# Everyone else keeps TOCalls, so mail addressed to that station specifically
+# still forwards straight there, and claims nothing else.
+#
+# Both fields matter and they catch different mail. ATCalls is the "@BBS" a
+# bulletin is addressed to (ALL@PHL); HRoutes is the hierarchical route of a
+# personal address (k9abc@dx1prd.ncr.luz.phl.asia). Blanking one and leaving
+# the other moves the duplication rather than stopping it.
+#
+# If no partner matches HOME_BBS -- it was left blank, or names a station not
+# in the list -- the FIRST partner takes the routing. Something has to, or
+# packet mail to other stations is queued nowhere at all and sits in the
+# mailbox looking sent.
+#
 # RMS entries in the list are skipped: gen_linmail_rms writes that one.
 gen_linmail_partners() {
     local what="$1" list item call ssid area n=1
     list="$(conf_get FORWARD_PARTNERS '')"
     [ -n "$list" ] || return 0
     area="$(conf_get HROUTE 'NCR.LUZ.PHL.ASIA' | awk -F. '{print $(NF-1)}')"
+    local route_call; route_call="$(gen_routing_partner)"
 
     local IFS=,
     for item in $list; do
@@ -436,9 +513,9 @@ gen_linmail_partners() {
   {
     TOCalls = "$call";
     ConnectScript = "C 1 $call-$ssid";
-    ATCalls = "$area";
-    HRoutes = "$area.ASIA";
-    HRoutesP = "$(conf_get HROUTE 'NCR.LUZ.PHL.ASIA')";
+    ATCalls = "$([ "$call" = "$route_call" ] && printf '%s' "$area")";
+    HRoutes = "$([ "$call" = "$route_call" ] && printf '%s.ASIA' "$area")";
+    HRoutesP = "$([ "$call" = "$route_call" ] && conf_get HROUTE 'NCR.LUZ.PHL.ASIA')";
     FWDTimes = "";
     Enabled = $(gen_fwd_enabled);
     RequestReverse = $(gen_is_home_bbs "$call" && echo 1 || echo 0);
@@ -485,6 +562,10 @@ gen_linmail_rms() {
     script=""
     for g in $(printf '%s' "$gw" | tr ',' ' '); do
         g="$(printf '%s' "$g" | tr -d '[:space:]' | tr 'a-z' 'A-Z')"
+        # 0.9.225: "VARA:4I1JKA-10" is a VARA FM gateway, called on LinBPQ's
+        # VARA port (2, see gen_vara_port); a plain callsign is SARA FM (1).
+        local port=1
+        case "$g" in VARA:*) port=2; g="${g#VARA:}" ;; esac
         # 0.9.134, field (DW1IRF-5): a script ending "ELSE PAUSE 5 C 1 RMS".
         # RMS is the name of the ENTRY, not of a station: there is nothing on
         # the air called RMS, so that line is a connect attempt that can only
@@ -496,8 +577,13 @@ gen_linmail_rms() {
             *-[0-9]|*-[0-9][0-9]) : ;;
             *) continue ;;
         esac
-        if [ "$first" = 1 ]; then script="C 1 $g"; first=0
-        else script="$script\\r\\nELSE\\r\\nPAUSE 5\\r\\nC 1 $g"; fi
+        # 0.9.233 (DW1IRF): a VARA port is ATTACHed, then the call is a plain
+        # "C CALL" -- "C 2 CALL" is refused by LinBPQ for a VARA port, and the
+        # script's ELSE then dialled the next gateway on SARA FM instead.
+        local dial="C $port $g"
+        [ "$port" = 2 ] && dial="ATT 2\\r\\nC $g"
+        if [ "$first" = 1 ]; then script="$dial"; first=0
+        else script="$script\\r\\nELSE\\r\\nPAUSE 5\\r\\n$dial"; fi
     done
     # Every answer was dropped: an entry with an empty script dials nothing,
     # so write no entry at all rather than a broken one.

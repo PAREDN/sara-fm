@@ -30,15 +30,20 @@ check and improve it.
 - **Phone web page** and a **Raspberry Pi** headless mode for low-power
   go-kits.
 - **One-button Tune** that sets audio levels between two stations.
+- **Automatic TX level**: in every session the far station measures how it
+  hears you and sets your transmit level. Adapted from Aether FM (KK4ODA).
+- **VARA FM through VerityRF**: Auto mode, a volunteer "always on" mode, VARA
+  Ping and VARA Tune, using PAREDN's build of the VerityRF engine.
 
 ## Getting started
 
 - **Windows gateways and clients:** download the latest `sara-fm-*-win64.zip`
-  from *Releases*, unzip it, and follow `QUICKSTART_GATEWAY.txt`. No Python
-  install is needed.
+  from [Releases](https://github.com/PAREDN/sara-fm/releases/latest), unzip it,
+  and follow `QUICKSTART_GATEWAY.txt`. No Python install is needed.
 - **Raspberry Pi and anything running from source:** download the latest
-  `sara-fm-*-source.zip` from *Releases* (or clone this repository), unzip
-  it, and follow the Pi or source instructions below.
+  `sara-fm-*-source.zip` from
+  [Releases](https://github.com/PAREDN/sara-fm/releases/latest) (or clone this
+  repository), unzip it, and follow the Pi or source instructions below.
 - **From source** (Windows or Linux, Python 3.11+):
 
   ```
@@ -49,9 +54,11 @@ check and improve it.
   Run the offline tests first with `python test_offline.py`.
 
 - **Raspberry Pi (go-kits, small gateways):** runs with no screen, operated
-  from a web page on your phone. Run `bash pi/install_pi.sh` and see
-  [`docs/RASPBERRY_PI.md`](docs/RASPBERRY_PI.md). Mail comes from LinBPQ and
-  PAREDN Webmail on the phone (`pi/install_linbpq.sh`). Pat also works.
+  from a web page on your phone. For a full station -- modem, node and mail
+  page -- run `bash pi/install_pi.sh` once, then `paredn` and choose "Install
+  everything"; the wizard writes every config from one set of answers. For the
+  modem alone, `pi/install_pi.sh` is all you need. See
+  [`docs/RASPBERRY_PI.md`](docs/RASPBERRY_PI.md). Pat also works.
 - **Any computer:** add `--web` to also get the phone page, e.g.
   `python sara_pingpong.py --web`.
 
@@ -98,6 +105,15 @@ For code changes:
   sending a change. Both must pass.
 - If you write your own implementation, decoding every file in `test-vectors/`
   is the first milestone.
+
+## Acknowledgements
+
+- **Aether FM** by Facundo, KK4ODA: SARA FM's Automatic TX level follows its
+  design for the far station calibrating the level (ADR-0117, stage 2). Aether
+  FM is MIT / Apache-2.0 licensed.
+- **VerityRF** (verityrf.com), GPL-3.0: the VARA FM-compatible engine SARA FM
+  runs for VARA FM sessions. PAREDN's changes are listed in
+  `verityrf/PAREDN-CHANGES.md`.
 
 ## License
 

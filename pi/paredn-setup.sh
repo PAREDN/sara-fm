@@ -135,13 +135,30 @@ ask_forwarding() {
     # which reads as an instruction to put RMS in the list. RMS is the name of
     # the entry email leaves by, not a station anyone can call -- the next
     # question is where the gateways go.
-    note "The BBS stations this station may call, as buttons on the mail page."
-    note "Packet mail only -- email goes in the next question."
-    note "Name each one, e.g.  DX1FLR-4:Packet mail,DV1UK-4:NCR mail"
-    conf_ask FORWARD_PARTNERS "Forwarding partners" ""
+    # 0.9.184, field (DW1IRF-5): this used to invite a LIST, and a list is
+    # what caused the trouble. Every partner was written as able to carry
+    # mail for the whole area, so one bulletin went on the air once per
+    # partner. A client has one uplink -- its home BBS -- and that station
+    # routes onward, which is what the hierarchical address is for.
+    #
+    # So the home BBS is now the default answer, already filled in from the
+    # question above. Pressing Enter gives a correct client station, and the
+    # volunteer who has a real reason for a second partner can still type
+    # one. Every PAREDN station is in the mail page's dropdown either way:
+    # the dropdown comes from the station list, not from this answer.
+    local _home_bbs; _home_bbs="$(conf_get HOME_BBS '' | cut -d. -f1 | cut -d- -f1 |
+        tr '[:lower:]' '[:upper:]')"
+    note "The BBS that carries your packet mail onward -- normally just your"
+    note "home BBS. Email goes in the next question, and the mail page lists"
+    note "every PAREDN station whatever you answer here."
+    note "Name it, e.g.  ${_home_bbs:-DV1UK}-4:Home BBS"
+    note "A second one is only for a station that forwards for others."
+    conf_ask FORWARD_PARTNERS "Forwarding partners" \
+        "$([ -n "$_home_bbs" ] && printf '%s-4:Home BBS' "$_home_bbs")"
     note "And the RMS gateways that carry your email out, best first."
     note "Callsigns with their SSID, usually -10, e.g. DV1UK-10,DX1FLR-10"
     note "They are tried in turn, five seconds apart. Do not type RMS here."
+    note "A VARA FM gateway (needs VerityRF built): VARA: in front, e.g. VARA:4I1JKA-10"
     conf_ask RMS_GATEWAYS "RMS gateways" ""
     conf_load
 }

@@ -44,6 +44,10 @@ SETTINGS = {
     "ra_board": ("ra_board_var", "choice"),
     "serial_port": ("serial_port_var", "str"),
     "pi_gpio_pin": ("pi_gpio_var", "int"),
+    "civ_address": ("civ_addr_var", "str"),           # v0.9.190
+    "civ_baud": ("civ_baud_var", "int"),
+    "hamlib_host": ("hamlib_host_var", "str"),      # v0.9.189
+    "hamlib_port": ("hamlib_port_var", "int"),
     "dcd_mode": ("dcd_mode_var", "choice"),
     "gateway": ("gateway_var", "bool"),
     "digipeater": ("digi_var", "bool"),
@@ -56,7 +60,34 @@ SETTINGS = {
     "kiss_port": ("kiss_port_var", "int"),
     "remote_kiss": ("remote_kiss_var", "bool"),
     "kiss_allow": ("kiss_allow_var", "str"),
+    # v0.9.194: VARA FM through VerityRF, as a second mode
+    "modem_mode": ("modem_mode_var", "choice"),
+    "verityrf_path": ("verityrf_path_var", "str"),
+    "vara_port": ("vara_port_var", "int"),               # v0.9.195
+    "vara_use_sara": ("vara_use_sara_var", "bool"),
+    "vara_remote": ("vara_remote_var", "bool"),
+    "vara_drive": ("vara_drive_var", "int"),             # v0.9.224: the Pi's VARA drive level
+    "vara_on_call": ("vara_on_call_var", "bool"),        # v0.9.225
 }
+
+
+def _modem_modes() -> list:
+    try:
+        import vara_mode
+        return list(vara_mode.MODES)
+    except Exception:
+        return ["SARA"]
+
+
+def _running(a) -> bool:
+    """v0.9.194: SARA FM's own modem, or VerityRF in VARA mode."""
+    fn = getattr(a, "_running", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            pass
+    return getattr(a, "engine", None) is not None
 
 
 def _meter(g):
@@ -266,7 +297,9 @@ class WebUI:
         return {
             "version": ofdm_core.VERSION,
             "call": self._var("call_var"),
-            "running": getattr(a, "engine", None) is not None,
+            "running": _running(a),
+            "modem": self._var("modem_mode_var") or "SARA",          # v0.9.194
+            "vara_result": getattr(self.app, "_vara_last_result", "") or "",   # v0.9.224
             "status": self._var("status_var"),
             "mode_line": self._var("sb_mode_var"),
             "dcd_text": self._var("dcd_text_var"),
@@ -294,12 +327,14 @@ class WebUI:
                                "64QAM Wide C", "64QAM Wide"],
                 "input_device": self._values("in_dev_combo"),
                 "output_device": self._values("out_dev_combo"),
-                "ptt": ["VOX", "CM108", "RTS", "DTR", "Pi GPIO"],
+                "ptt": ["VOX", "CM108", "RTS", "DTR", "Pi GPIO", "CI-V", "HAMLIB"],
                 "ra_board": self._values("ra_board_combo"),
                 "serial_port": self._values("serial_port_combo"),
                 "dcd_mode": dcd_opts,
+                "modem_mode": _modem_modes(),
             },
             "chat": self._chat_snapshot(),
+            "term": self._term_snapshot(),
             "notices": notices,
             "headless": self.headless,
             "window_shown": self._window_shown(),
@@ -378,6 +413,20 @@ class WebUI:
         except Exception:
             return False
 
+    def _term_snapshot(self) -> dict:
+        """v0.9.192: the SARA Terminal for the phone.
+
+        The whole buffer goes every poll, capped, rather than only what is
+        new. Sending "since line N" would need per-phone state on the
+        server, and a gateway can have two phones and a laptop looking at it
+        -- whichever polled last would have stolen the lines from the
+        others. The cap keeps it small enough not to matter.
+        """
+        t = getattr(self.app, "web_term", None)
+        if t is None:
+            return {"available": False}
+        return dict(t.poll(0), available=True)
+
     def _chat_snapshot(self) -> dict:
         ch = getattr(self.app, "chat", None)
         if ch is None:
@@ -425,11 +474,13 @@ class WebUI:
     def _do(self, name: str, args: dict):
         a = self.app
         if name == "start":
-            if a.engine is None:
+            if not _running(a):
                 a._toggle_connect()
         elif name == "stop":
-            if a.engine is not None:
+            if _running(a):
                 a._toggle_connect()
+        elif name == "check_verityrf":                # v0.9.194
+            a._check_verityrf()
         elif name == "drop_link":
             # v0.9.148: break off a connect that is going nowhere, so the
             # operator can call a different gateway without waiting for a
@@ -445,6 +496,16 @@ class WebUI:
                     a._log("Nothing to drop: BPQ32 is not connected.")
         elif name == "ping":
             a._send_ping()
+        elif name == "vara_ping":                     # v0.9.224: from the phone (the Pi)
+            a._vara_ping()
+        elif name == "vara_tune":
+            a._vara_tune()
+        elif name == "version":
+            # v0.9.188: a version probe, deliberately its own button rather
+            # than part of every ping. The flag it sets makes a station older
+            # than 0.9.188 ignore the ping entirely in bridge mode, so on an
+            # ordinary ping it would make a working gateway look dead.
+            a._send_version_probe()
         elif name == "tune":
             a._start_autotune()
         elif name == "tune_tx":
@@ -453,6 +514,21 @@ class WebUI:
             a._start_tune()
         elif name == "tx_anyway":
             a._dcd_override()
+        elif name == "term_connect":
+            # v0.9.192. The refusals come back as text for the phone to show:
+            # a sysop on a hilltop with only a handset needs to be told that
+            # the terminal wants its own SSID, not left guessing why nothing
+            # happened.
+            t = a.web_term
+            why = t.connect(str(args.get("target", "")), str(args.get("mycall", "")) or None)
+            if why:
+                t._sys("*** " + why)
+        elif name == "term_disconnect":
+            a.web_term.disconnect()
+        elif name == "term_send":
+            why = a.web_term.send(str(args.get("line", "")))
+            if why:
+                a.web_term._sys("*** " + why)
         elif name == "target":
             call = str(args.get("call", "")).strip().upper()
             if call:
@@ -694,9 +770,11 @@ class WebUI:
         return H
 
 
-ACTIONS = {"start", "stop", "drop_link", "ping", "tune", "tune_tx", "tune10", "tx_anyway", "target", "save_target",
+ACTIONS = {"start", "stop", "drop_link", "ping", "version", "tune", "tune_tx", "tune10", "tx_anyway", "target", "save_target",
+           "term_connect", "term_disconnect", "term_send",
            "set", "levels", "refresh_devices", "test_ptt", "save_report", "record", "chat_send",
-           "chat_net", "chat_read", "dismiss", "show_window", "hide_window", "quit"}
+           "chat_net", "chat_read", "dismiss", "show_window", "hide_window", "quit",
+           "check_verityrf", "vara_ping", "vara_tune"}
 
 
 PAGE = r"""<!doctype html>
@@ -767,11 +845,12 @@ max-height:60vh;overflow:auto}
 [hidden]{display:none!important}
 </style></head><body><div class="wrap">
 <header><h1 id="call">SARA FM</h1><span class="sub" id="ver"></span><span class="sub" id="conn"></span>
-<a id="mail" class="maillink" hidden>Mail</a></header>
+<a id="mail" class="maillink" target="paredn-webmail" hidden>Mail</a></header>
 <div id="notices"></div>
 <nav class="tabs" role="tablist">
  <button role="tab" data-tab="radio" aria-selected="true">Radio</button>
  <button role="tab" data-tab="chat">Chat <span id="unread" class="badge" hidden></span></button>
+ <button role="tab" data-tab="term">Terminal</button>
  <button role="tab" data-tab="log">Log</button>
  <button role="tab" data-tab="setup">Setup</button>
 </nav>
@@ -813,11 +892,14 @@ max-height:60vh;overflow:auto}
  <div class="btns">
   <button id="b-start" class="primary">Start</button>
   <button data-act="ping">Ping</button>
+  <button data-act="version">Version</button>
   <button data-act="tune">Tune</button>
   <button data-act="tune10">Tune 10 s</button>
   <button data-act="tx_anyway">TX anyway</button>
+  <button data-act="vara_ping">VARA Ping</button>
+  <button data-act="vara_tune">VARA Tune</button>
  </div>
- <div class="card"><div class="hint" id="status"></div></div>
+ <div class="card"><div class="hint" id="status"></div><div class="hint" id="vara-result"></div></div>
 </section>
 
 <section id="tab-chat" hidden>
@@ -834,6 +916,25 @@ max-height:60vh;overflow:auto}
  </div>
 </section>
 
+<section id="tab-term" hidden>
+ <div class="card">
+  <div class="row"><label for="term-mycall" style="flex:0 0 90px;align-self:center">My call</label>
+   <input type="text" id="term-mycall" placeholder="DW1IRF-7" autocapitalize="characters"></div>
+  <div class="row" style="margin-top:6px"><label for="term-target" style="flex:0 0 90px;align-self:center">Connect to</label>
+   <input type="text" id="term-target" list="term-targets" placeholder="DX1PRD-12" autocapitalize="characters">
+   <datalist id="term-targets"></datalist></div>
+  <div class="row" style="margin-top:8px">
+   <button id="b-term-conn" class="primary">Connect</button>
+   <button id="b-term-disc">Disconnect</button></div>
+  <div id="term-state" style="margin-top:6px;color:#555;font-size:13px">not connected</div>
+ </div>
+ <div class="card">
+  <div class="msgs" id="term-out" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;white-space:pre-wrap"></div>
+  <div class="row" style="margin-top:8px"><input type="text" id="term-line" placeholder="Type a line, then Send">
+   <button id="b-term-send" class="primary" style="flex:0 0 80px">Send</button></div>
+ </div>
+</section>
+
 <section id="tab-log" hidden><div class="card"><div class="row" style="margin-bottom:8px">
 <button class="btn" id="b-report">Save report</button>
 <span class="muted" id="report-note">this run's log and station details, as one file to send</span>
@@ -844,8 +945,10 @@ max-height:60vh;overflow:auto}
 
 <section id="tab-setup" hidden><div class="card" id="setup"></div>
  <div class="btns" style="margin-top:8px"><button id="b-save" class="primary">Save settings</button>
- <button data-act="refresh_devices">Find devices</button><button data-act="test_ptt">Test PTT (2 s)</button></div>
- <p class="hint">Device, PTT and KISS port changes restart SARA FM by itself.</p>
+ <button data-act="refresh_devices">Find devices</button><button data-act="test_ptt">Test PTT (2 s)</button>
+ <button data-act="check_verityrf">Check VerityRF</button></div>
+ <p class="hint">Device, PTT, KISS port and Modem changes restart SARA FM by itself. In VARA mode VerityRF
+ has the radio: SARA FM's own modem, Chat, Terminal and Ping are off.</p>
  <div class="btns" id="winbtns" hidden style="margin-top:8px"><button id="b-win"></button>
  <button id="b-quit" class="stop">Close SARA FM</button></div>
  <p class="hint" id="winhint" hidden>On a slow PC, hiding the SARA FM window saves the most CPU: run it from this page instead.</p>
@@ -879,7 +982,7 @@ $('b-report').onclick=async()=>{const n=$('report-note');n.textContent='saving..
  await act('save_report');setTimeout(()=>{n.innerHTML='<a href="/report" download>download the report</a>'
  +' - send this file for a test report';},1200);};
 document.querySelectorAll('[role=tab]').forEach(t=>t.onclick=()=>{document.querySelectorAll('[role=tab]').forEach(x=>x.setAttribute('aria-selected',x===t));
- ['radio','chat','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);});
+ ['radio','chat','term','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);});
 // v0.9.111: the Ping window's picture, drawn as SVG so it works on a phone.
 // The colours and wording come from the state, which gets them from tuning.py
 // -- the same call the desktop window makes -- so the two agree.
@@ -943,7 +1046,7 @@ function render(){const s=S;if(!s)return;
  if(s.settings)lvFromState(s.settings);
  $('call').textContent=(s.call||'SARA FM');$('ver').textContent=s.version;
  $('conn').textContent=s.running?'running':'stopped';
- if(s.mail_port){const m=$('mail');m.hidden=false;m.href=location.protocol+'//'+location.hostname+':'+s.mail_port+'/';}
+ if(s.mail_port){const m=$('mail');m.hidden=false;m.href=location.protocol+'//'+location.hostname+':'+s.mail_port+'/operator';}
  lamp('l-tx',s.lamps.tx,'var(--tx)');lamp('l-rx',s.lamps.rx,'var(--rx)');lamp('l-tcp',s.lamps.tcp,'var(--ok)');
  $('l-dcd').style.background=s.lamps.dcd&&s.lamps.dcd!=='#888'&&s.running?s.lamps.dcd:'';
  $('dcdtext').textContent=s.dcd_text?('DCD: '+s.dcd_text):'';
@@ -965,7 +1068,7 @@ function render(){const s=S;if(!s)return;
  const r=s.meters.rx,lo=(r.target-r.window/2-r.lo)/(r.hi-r.lo)*100,w=r.window/(r.hi-r.lo)*100;
  $('m-rx-band').style.left=lo+'%';$('m-rx-band').style.width=w+'%';
  $('modeline').textContent=s.mode_line||'';$('tune').textContent=s.tune||'Tune: not run yet';
- $('status').textContent=s.status||'';const bs=$('b-start');bs.textContent=s.running?'Stop':'Start';bs.className=s.running?'stop':'primary';
+ $('status').textContent=s.status||'';$('vara-result').textContent=s.vara_result?('VARA: '+s.vara_result):'';const bs=$('b-start');bs.textContent=s.running?'Stop':'Start';bs.className=s.running?'stop':'primary';
  // v0.9.115: a <datalist> filters its suggestions by what is already typed,
  // so after typing DX1PAR the saved DV1UK was hidden and the list looked
  // like it had lost it. A plain dropdown always shows every saved station.
@@ -982,9 +1085,44 @@ function render(){const s=S;if(!s)return;
    rn.innerHTML='<a href="/recording" download>download the recording</a> - send this file for a look at the audio';}}
  $('tlevels').textContent=s.target_levels||'';
  $('notices').innerHTML=s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
- renderChat();if(!setupBuilt)buildSetup(false);
+ renderChat();renderTerm();if(!setupBuilt)buildSetup(false);
  const wb=s.platform==='win32';$('winbtns').hidden=!wb;$('winhint').hidden=!wb;
  if(wb){$('b-win').textContent=s.window_shown?'Hide window on the PC':'Show window on the PC';}}
+// v0.9.192: the SARA Terminal. The output box is only rewritten when the
+// line count changes -- rebuilding it every poll would fight the operator's
+// scrolling and lose a selection mid-drag on a phone.
+let termSeen=-1,termTouched=0;
+function renderTerm(){const t=S.term||{};
+ if(!t.available){$('term-state').textContent='terminal not available';return;}
+ const st=$('term-state');
+ st.textContent=t.connected?('connected as '+(t.mycall||'')):(t.state||'not connected');
+ $('b-term-conn').disabled=!!t.connected;$('b-term-disc').disabled=!t.connected;
+ $('b-term-send').disabled=!t.connected;
+ // Don't fight someone typing in these two boxes.
+ if(Date.now()-termTouched>4000){
+  if(t.mycall&&$('term-mycall').value!==t.mycall&&document.activeElement!==$('term-mycall'))
+   $('term-mycall').value=t.mycall;
+  const dl=$('term-targets');
+  if(dl.childElementCount!==(t.targets||[]).length){dl.innerHTML='';
+   (t.targets||[]).forEach(x=>{const o=document.createElement('option');o.value=x;dl.appendChild(o);});}
+ }
+ const lines=t.lines||[];const last=t.last||0;
+ if(last===termSeen)return;termSeen=last;
+ const box=$('term-out');
+ const atEnd=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+ box.innerHTML='';
+ lines.forEach(l=>{const d=document.createElement('div');
+  d.textContent=l.text;
+  if(l.kind==='me')d.style.color='#0a6';else if(l.kind==='sys')d.style.color='#a60';
+  box.appendChild(d);});
+ if(atEnd)box.scrollTop=1e9;}
+$('b-term-conn').onclick=()=>{termSeen=-1;act('term_connect',{target:$('term-target').value,mycall:$('term-mycall').value});};
+$('b-term-disc').onclick=()=>act('term_disconnect',{});
+function termSend(){const v=$('term-line').value;if(!v)return;$('term-line').value='';act('term_send',{line:v});}
+$('b-term-send').onclick=termSend;
+$('term-line').addEventListener('keydown',e=>{if(e.key==='Enter')termSend();});
+['term-mycall','term-target'].forEach(id=>$(id).addEventListener('input',()=>{termTouched=Date.now();}));
+
 function renderChat(){const c=S.chat||{convs:[]};let unread=0;c.convs.forEach(x=>unread+=x.unread||0);
  $('unread').hidden=!unread;$('unread').textContent=unread;
  $('convs').innerHTML=c.convs.map(x=>`<button data-peer="${esc(x.peer)}"><span>${esc(x.net?'NET room':x.peer)}</span>${x.unread?`<span class="badge">${x.unread}</span>`:''}</button>`).join('')||'<p class="hint">No conversations yet.</p>';
@@ -998,10 +1136,19 @@ $('b-newpeer').onclick=()=>{const p=$('newpeer').value.trim().toUpperCase();if(p
 $('b-send').onclick=()=>{const t=$('msgtext').value;if(t.trim()&&openPeer){act('chat_send',{to:openPeer,text:t});$('msgtext').value='';}};
 $('msgtext').onkeydown=e=>{if(e.key==='Enter')$('b-send').click();};
 $('b-cq').onclick=()=>act('chat_net',{kind:'cq',text:''});$('b-checkin').onclick=()=>act('chat_net',{kind:'checkin',text:''});
-const FIELDS=[['callsign','My callsign','text'],['modulation','Modulation','select'],['rx_gain_db','RX gain (dB)','number'],
+const FIELDS=[['modem_mode','Modem (SARA, or VARA FM through VerityRF)','select'],
+ ['verityrf_path','VerityRF engine location (blank: SARA FM looks for it)','text'],
+ ['vara_port','VARA port (Winlink Express / Pat / BPQ32 connect here; not the KISS port)','number'],
+ ['vara_use_sara','Use SARA FM\'s sound card and PTT for VerityRF','check'],
+ ['vara_remote','Allow Winlink programs on other computers to use the VARA port (no password on it)','check'],
+ ['vara_drive','VARA drive level (dB, -30 to 0; VARA Tune saves one per station)','number'],
+ ['vara_on_call','Auto: start VerityRF only when LinBPQ makes a VARA call (it stays connected)','check'],
+ ['callsign','My callsign','text'],['modulation','Modulation','select'],['rx_gain_db','RX gain (dB)','number'],
  ['tx_level_pct','TX level (%)','number'],['tx_delay_ms','TX delay (ms)','number'],['input_device','Input device','select'],
  ['output_device','Output device','select'],['ptt','PTT','select'],['ra_board','RA-Board (CM108)','select'],
- ['serial_port','Serial port (RTS / DTR)','text'],['pi_gpio_pin','Pi GPIO pin (BCM)','number'],['dcd_mode','DCD mode','select'],
+ ['serial_port','Serial port (RTS / DTR)','text'],['pi_gpio_pin','Pi GPIO pin (BCM)','number'],
+ ['civ_address','CI-V radio or hex address','text'],['civ_baud','CI-V speed','number'],
+ ['hamlib_host','rigctld host (for HAMLIB)','text'],['hamlib_port','rigctld port','number'],['dcd_mode','DCD mode','select'],
  ['gateway','This station is a gateway (one set of levels for every caller)','check'],['slow_pc_buffer','Slow PC mode: larger audio buffer, lighter window (buffer takes effect at Start)','check'],['no_coded_modes','No C modes: ask others not to send 16QAM / 64QAM Wide C here','check'],['digipeater','Digipeater on','check'],['digi_alias','Digipeater alias','text'],
  ['kiss_port','KISS TCP port (BPQ32 / Winlink Express)','number'],['remote_kiss','Allow KISS clients on other computers (a saved change restarts SARA FM)','check'],['kiss_allow','Allow from','text']];
 function buildSetup(force){if(!S||(setupBuilt&&!force))return;const st=S.settings,op=S.options;

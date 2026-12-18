@@ -140,8 +140,9 @@ for sc in (False, True):
 # indistinguishable from v0.9.174 on the air and an A/B is clean.
 la.SCATTER_ENABLED = False
 ok("switched off, the capability is not advertised", not (la.my_caps() & la.CAP_SCATTER))
+# v0.9.239: CAP_LEVEL (the level measurement) is a new bit of its own, always on
 ok("...and the older bits are untouched",
-   la.my_caps() == (la.CAP_QAM16 | la.CAP_QAM64 | la.CAP_CODED))
+   la.my_caps() & ~la.CAP_LEVEL == (la.CAP_QAM16 | la.CAP_QAM64 | la.CAP_CODED))
 la.SCATTER_ENABLED = True
 ok("switched on, the capability is advertised", bool(la.my_caps() & la.CAP_SCATTER))
 ok("...and still does not disturb the older bits",

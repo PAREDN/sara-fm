@@ -346,6 +346,21 @@ CP_MIN_SNR_DB = 10.0       # weaker stations: the level test alone, as before
 FILL_STEADY_S = 12.0
 FILL_FOREIGN_HOLD_S = 1800.0
 FILL_FOREIGN_MAX_S = 2.5
+# v0.9.240, field (DX1FLR, 0.9.239, "SARA-PP signals only"): a whine near
+# 1 kHz at -49..-50 dBFS -- right at BUSY_ABS_MIN_RMS -- kept the lamp yellow
+# all night ("DCD busy 15s ... SARA-PP signal ... level -50 dBFS", 30+ times).
+# Wavering across -50 dBFS it kept dropping out for a moment, so it was never
+# heard 12 s unbroken and never marked foreign; and a session failed when
+# DX1FLR waited 27 s for "clear" while DW1IRF polled and gave up (DM).
+# Two fixes:
+#  * On FM a station's audio arrives at much the same level however strong or
+#    weak its signal (the receiver's limiter); weak signals get noisier, not
+#    quieter. DX1FLR heard its callers at -8..-22 dBFS. A "fill tone" 20 dB
+#    below the weakest station heard in the last 10 minutes is not a station:
+#    FILL_BELOW_WEAKEST_DB. (No station heard yet: as before.)
+#  * Dropouts shorter than FILL_GAP_S don't restart the 12 s count.
+FILL_BELOW_WEAKEST_DB = 20.0
+FILL_GAP_S = 1.5
 SIGNAL_LEVEL_HISTORY = 20          # recent received frames remembered
 SIGNAL_LEVEL_MAX_AGE_S = 600.0     # forget levels older than this
 # A real collision was directly OBSERVED on the radio (not just inferred
@@ -1299,16 +1314,29 @@ class AudioEngine:
 
     def _fill_heard(self) -> bool:
         fe = getattr(self, "_fill_ema", None)
-        return (fe is not None and fe >= FILL_DETECT_DB
-                and getattr(self, "_rx_rms_ema", 0.0) >= BUSY_ABS_MIN_RMS)
+        lvl = getattr(self, "_rx_rms_ema", 0.0)
+        if not (fe is not None and fe >= FILL_DETECT_DB and lvl >= BUSY_ABS_MIN_RMS):
+            return False
+        try:                                           # v0.9.240: see FILL_BELOW_WEAKEST_DB
+            w = self.weakest_signal_dbfs()
+        except Exception:
+            w = None
+        return w is None or 20 * np.log10(max(lvl, 1e-9)) >= w - FILL_BELOW_WEAKEST_DB
 
     def _track_steady_tone(self, now: float | None = None):
         """Note how long the fill tone has been heard unbroken; past
         FILL_STEADY_S it is a foreign steady tone -- see FILL_STEADY_S."""
         now = time.time() if now is None else now
         if not self._fill_heard():
-            self._fill_on_since = None
+            # v0.9.240: a wavering whine drops out for a moment -- only a
+            # real pause (FILL_GAP_S) restarts the count
+            off = getattr(self, "_fill_off_since", None)
+            if off is None:
+                self._fill_off_since = now
+            elif now - off > FILL_GAP_S:
+                self._fill_on_since = None
             return
+        self._fill_off_since = None
         lvl = getattr(self, "_rx_rms_ema", 0.0)
         if (getattr(self, "_fill_on_since", None) is None
                 or lvl > 3.0 * getattr(self, "_fill_on_level", lvl)):
@@ -1882,7 +1910,14 @@ class AudioEngine:
                         # destination -- after merging, before encoding, so the
                         # echo filter and ACKMODE see exactly what went out.
                         try:
-                            payload = fin(payload, modulation)
+                            out = fin(payload, modulation)
+                            # v0.9.239: (payload, level multiplier) -- LevelLoop's
+                            # per-frame level, inside the sound card's full scale
+                            if isinstance(out, tuple):
+                                payload, mult = out
+                                gain = min(1.0, gain * float(mult))
+                            else:
+                                payload = out
                         except Exception:
                             pass
                     burst = ofdm.frame_encode(payload, modulation=modulation,

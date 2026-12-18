@@ -1,0 +1,12 @@
+VerityRF Modem 0.1.28-paredn.1 -- PAREDN's build of VerityRF (https://verityrf.com/), GPL-3.0-or-later.
+
+This folder's verityrf.exe is VerityRF 0.1.28 with PAREDN's changes for SARA FM: VARA FM's
+ping (the PING host command, answering pings). The changes are listed in PAREDN-CHANGES.md
+beside this file. The licence is LICENSE beside this file.
+
+Source:
+  * VerityRF 0.1.28 as released: https://modem.verityrf.com/latest/verityrf-source.tar.gz
+  * PAREDN's changes: verityrf-0.1.28-paredn.1-source.zip / verityrf-0.1.28-paredn.1.patch,
+    from PAREDN (DX1PRD) on request, and published with SARA FM's source.
+Built on Windows with build_verityrf.bat (Rust 1.99.1, MSVC). sha256 of verityrf.exe:
+bbe4f34b4a7ea7def19ef91f48f4ea3e7ae559fa97f2a36076010936e127aa8c

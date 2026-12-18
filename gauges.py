@@ -67,6 +67,12 @@ class AnalogMeter(tk.Canvas):
         self._target_db = self.lo
         self._peak = None
         self._face_bottom = face_bottom
+        self._build(caption or "---")
+        self._job = None
+        self._tick()
+
+    def _build(self, caption: str, color: str = "#e8e8e8"):
+        width, height = self.w, self.h
         self._draw_face()
         sh = _mix(self.FACE, "#000000", 0.35)
         self._shadow = self.create_line(0, 0, 0, 0, fill=sh, width=2)
@@ -76,12 +82,25 @@ class AnalogMeter(tk.Canvas):
         # caption strip under the face
         cy0 = height - self.cap_h - 3
         self._cap_bg = self.create_rectangle(6, cy0, width - 6, height - 3, fill="#2a2a2a", outline="#555")
-        self._readout = self.create_text(width / 2, cy0 + self.cap_h / 2, text=caption or "---",
+        self._readout = self.create_text(width / 2, cy0 + self.cap_h / 2, text=caption,
                                          font=("TkDefaultFont", max(8, int(self.cap_h * 0.55)), "bold"),
-                                         fill="#e8e8e8")
+                                         fill=color)
         self._place_needle(self._db)
-        self._job = None
-        self._tick()
+
+    def set_scale(self, lo: float, hi: float, majors, unit: str = None):
+        """v0.9.200: a new range (SPEED: SARA's 3k, VerityRF's VARA up to 25k).
+        Redraws the face; the caption and the needle's value are kept."""
+        if (float(lo), float(hi), tuple(majors)) == (self.lo, self.hi, tuple(self.majors)):
+            return
+        cap = self.itemcget(self._readout, "text")
+        col = self.itemcget(self._readout, "fill")
+        self.lo, self.hi, self.majors = float(lo), float(hi), tuple(majors)
+        if unit is not None:
+            self.unit = unit
+        self._db = max(self.lo, min(self.hi, self._db))
+        self._target_db = max(self.lo, min(self.hi, self._target_db))
+        self.delete("all")
+        self._build(cap, col)
 
     # ── geometry ─────────────────────────────────────────────────────
     def _angle(self, db: float) -> float:
@@ -222,6 +241,94 @@ class AnalogMeter(tk.Canvas):
             except Exception:
                 pass
         super().destroy()
+
+
+class FlexMeter(AnalogMeter):
+    """v0.9.202: a bar meter in the style of FlexRadio's SmartSDR meters --
+    dark panel, light scale, a segmented bar (Flex blue, or the colour of the
+    zone it is in), a yellow peak marker, the readout underneath. Half the
+    height of the needle meters, for a SARA FM that is now two modems in one
+    window. Same calls as AnalogMeter (set_level, set_value, set_frame_level,
+    set_scale), so either can be shown."""
+    PANEL = "#0b0e12"
+    EDGE = "#2b333d"
+    TRACK = "#161b22"
+    SCALE = "#c9d3dd"
+    DIM = "#7f93a6"
+    FLEX_BLUE = "#2fa4e7"
+    PEAK = "#ffd23f"
+    GREEN, AMBER, RED = "#34c759", "#ffb020", "#ff453a"
+    SEG = 5                       # px per bar segment
+
+    def __init__(self, master, width=240, height=76, **kw):
+        super().__init__(master, width=width, height=height, **kw)
+        self.configure(bg=self.PANEL)
+
+    def _x(self, v: float) -> float:
+        f = (min(max(v, self.lo), self.hi) - self.lo) / (self.hi - self.lo)
+        return self._bx0 + f * (self._bx1 - self._bx0)
+
+    def _color_at(self, v: float) -> str:
+        if self.red_from is not None and v >= self.red_from:
+            return self.RED
+        for a, b, col in self.zones:
+            if a <= v <= b:
+                return {AnalogMeter.GREEN: self.GREEN, AnalogMeter.AMBER: self.AMBER,
+                        AnalogMeter.RED: self.RED}.get(col, col)
+        return self.FLEX_BLUE
+
+    def _build(self, caption: str, color: str = "#e8e8e8"):
+        w, h = self.w, self.h
+        pad = 8
+        self._bx0, self._bx1 = pad + 2, w - pad - 2
+        self.create_rectangle(1, 1, w - 2, h - 2, fill=self.PANEL, outline=self.EDGE)
+        self.create_text(pad, 10, text=self.title, anchor="w", font=("TkDefaultFont", 8, "bold"), fill=self.DIM)
+        self.create_text(w - pad, 10, text=self.unit, anchor="e", font=("TkDefaultFont", 7), fill=self.DIM)
+        fs = 7
+        for v in self.majors:
+            x = self._x(v)
+            col = self.RED if self.red_from is not None and v >= self.red_from else self.SCALE
+            self.create_text(x, 23, text=self.label_fmt(v), font=("TkDefaultFont", fs), fill=col)
+            self.create_line(x, 29, x, 34, fill=col)
+        by0, by1 = 35, 49
+        self._by = (by0, by1)
+        self.create_rectangle(self._bx0, by0, self._bx1, by1, fill=self.TRACK, outline=self.EDGE)
+        for a, b, col in self.zones:                      # thin zone strip under the bar
+            self.create_rectangle(self._x(a), by1 + 2, self._x(b), by1 + 4, outline="",
+                                  fill=self._color_at((a + b) / 2) if col else col)
+        if self.red_from is not None:
+            self.create_rectangle(self._x(self.red_from), by1 + 2, self._bx1, by1 + 4, outline="", fill=self.RED)
+        self._fill = self.create_rectangle(self._bx0, by0 + 1, self._bx0, by1, outline="", fill=self.FLEX_BLUE)
+        x = self._bx0 + self.SEG
+        while x < self._bx1:                               # segments: dark gaps over the bar
+            self.create_line(x, by0 + 1, x, by1, fill=self.PANEL)
+            x += self.SEG
+        self._peak_mark = self.create_line(0, 0, 0, 0, fill=self.PEAK, width=2)
+        self._readout = self.create_text(w / 2, h - 12, text=caption,
+                                         font=("TkDefaultFont", 9, "bold"), fill=color)
+        self._needle = self._fill                          # what _tick moves
+        self._place_needle(self._db)
+
+    def _place_needle(self, v: float):
+        by0, by1 = self._by
+        self.coords(self._fill, self._bx0, by0 + 1, self._x(v), by1)
+        self.itemconfigure(self._fill, fill=self._color_at(v))
+
+    def set_frame_level(self, db):
+        self._peak = db
+        by0, by1 = self._by
+        if db is None:
+            self.coords(self._peak_mark, 0, 0, 0, 0)
+            self.set_caption("Last frame: ---")
+            return
+        x = self._x(db)
+        self.coords(self._peak_mark, x, by0 - 3, x, by1 + 3)
+        ok = abs(db - self.target) <= self.window
+        self.set_caption(f"Last frame {db:.0f} dBFS",
+                         self.GREEN_LIT if ok else (self.RED_LIT if db > self.clip else self.AMBER_LIT))
+
+
+GAUGE_STYLES = {"flex": FlexMeter, "classic": AnalogMeter}
 
 
 class Lamp(tk.Canvas):

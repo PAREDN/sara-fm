@@ -34,6 +34,57 @@ import os
 # before numpy is first imported.
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
+
+
+def _early_vara_door(main: bool):
+    """v0.9.204 (K6IRF, installed 0.9.203): a Winlink Express VARA FM session
+    launches SARA FM and tries the VARA port within seconds. A cold start
+    (first run after installing or after a reboot, antivirus scanning every
+    file) took longer than that, so the session failed and only the second
+    try worked. So in Auto the VARA port is opened here, before the modem,
+    numpy and the window are even loaded; the program's connection waits in
+    it, and the window takes the port over (App._door_open) once it is up."""
+    if not main:
+        return None
+    try:
+        import json as _j
+        import sys as _s
+        here = os.path.dirname(_s.executable if getattr(_s, "frozen", False) else os.path.abspath(__file__))
+        try:
+            with open(os.path.join(here, "sara_pp_settings.json")) as fh:
+                st = _j.load(fh)
+        except (OSError, ValueError):
+            st = {}
+        mode = st.get("modem_mode")
+        # v0.9.216: a PAREDN gateway's VARA port belongs to BPQ32's VerityRF
+        role = st.get("station_role")
+        if role is None:
+            try:
+                with open(os.path.join(here, "station-role.txt"), encoding="utf-8-sig") as fh:
+                    role = fh.read().strip().lower()
+            except OSError:
+                role = None
+        if role in ("gateway", "always_on"):        # v0.9.243: so is an always-on station's
+            return None
+        base = os.environ.get("LOCALAPPDATA") or ""
+        installed = (bool(base) and os.path.normcase(here) == os.path.normcase(
+            os.path.join(base, "Programs", "SARA FM"))) or os.path.isfile(
+            os.path.join(here, "station-role.txt"))                 # v0.9.229: C:\SARA-FM
+        auto = (isinstance(mode, str) and mode.startswith("Auto")) or mode is None or \
+            (mode == "SARA" and installed and not st.get("auto_once_done"))
+        if not auto:
+            return None
+        import vara_door as _vd
+        port = int(st.get("vara_port") or 8300)
+        d = _vd.VaraDoor(port, bind="0.0.0.0" if st.get("vara_remote") else "127.0.0.1",
+                         ready_timeout=_vd.READY_TIMEOUT_COLD_S)
+        d.on_call = bool(st.get("vara_on_call", _s.platform.startswith("linux")))   # v0.9.225
+        return d.start()
+    except Exception:
+        return None          # the window opens it later, as before
+
+
+EARLY_DOOR = _early_vara_door(__name__ == "__main__")
 import collections
 import csv
 import json
@@ -64,14 +115,142 @@ import gauges
 import chat
 import chat_window
 import ax25_term          # v0.9.90: SARA Terminal
+import term_core          # v0.9.192: the same terminal, without a window
 import term_window
 import update_check      # v0.9.96: new-version notice
 import web_ui
 import chat_remote
+import vara_mode         # v0.9.194: VARA FM through the VerityRF engine
+import gateway_role      # v0.9.216: volunteer station / PAREDN gateway
+import vara_door         # v0.9.199: Auto -- the modem follows the Winlink session
+import vara_ping         # v0.9.203: VARA Ping (a link test through VerityRF)
 from audio_io import AudioEngine, list_devices
 from bpq_bridge import BpqBridge
-from ptt import (PTT_VOX, PTT_CM108, PTT_RTS, PTT_DTR, PTT_PIGPIO, PI_GPIO_DEFAULT_PIN,
-                 PTTController, enumerate_ra_boards)
+import ptt as ptt_mod
+from ptt import (PTT_VOX, PTT_CM108, PTT_RTS, PTT_DTR, PTT_PIGPIO, PTT_HAMLIB, PTT_CIV,
+                 PI_GPIO_DEFAULT_PIN,
+                 PTTController, enumerate_ra_boards, follow_renumbered)
+
+def minimize_own_console(platform: str = sys.platform, k32=None, u32=None) -> bool:
+    """v0.9.202 (K6IRF): the console window that opens with SARA-FM.exe goes
+    to the taskbar at once -- still there for its messages, not in the way.
+    Only SARA FM's own console: started from a Command Prompt, the console is
+    that window's, and it is left alone. -> True if minimized."""
+    if not platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        k32 = k32 or ctypes.windll.kernel32
+        u32 = u32 or ctypes.windll.user32
+        hwnd = k32.GetConsoleWindow()
+        if not hwnd:
+            return False
+        pids = (ctypes.c_uint32 * 8)()
+        n = k32.GetConsoleProcessList(pids, 8)
+        if n != 1 or pids[0] != os.getpid():                 # someone else's console too
+            return False
+        u32.ShowWindow(hwnd, 7)                              # SW_SHOWMINNOACTIVE: no focus taken
+        return True
+    except Exception:
+        return False
+
+
+CARRY_OVER = ("sara_pp_settings.json", "sara_pp_speed.json", "sara_chat.json")
+
+
+def is_installed_copy(here: str, env=None) -> bool:
+    """v0.9.203: SARA FM installed by SARA-FM-Setup (the volunteers' copy), not
+    unzipped (gateways)."""
+    env = os.environ if env is None else env
+    # v0.9.229 (K6IRF): installed in C:\SARA-FM, not the hidden AppData folder. SARA-FM-Setup
+    # writes station-role.txt (since 0.9.216), so that marks an installed copy wherever it is.
+    if os.path.isfile(os.path.join(here, "station-role.txt")):
+        return True
+    base = env.get("LOCALAPPDATA")
+    if not base:
+        return False
+    want = os.path.normcase(os.path.abspath(os.path.join(base, "Programs", "SARA FM")))
+    return os.path.normcase(os.path.abspath(here)) == want
+
+
+def find_previous_install(here: str, roots, max_dirs: int = 1500, depth: int = 4, deadline_s: float = 8.0,
+                          clock=time.monotonic):
+    """v0.9.202: the folder of the SARA FM used last, so a fresh install (Setup
+    puts SARA FM in its own folder) starts with the station's callsign, sound
+    card, PTT, levels and chat. Looks under the given folders for
+    sara_pp_settings.json with a callsign in it; the newest wins.
+    roots: folders, or (folder, depth) pairs. v0.9.203 (K6IRF: the window
+    never came up): each folder searched in turn with a budget of its own --
+    0.9.202 began with all of C:\\ and spent everything there -- and the whole
+    search stops after deadline_s. -> folder or None."""
+    here_n = os.path.normcase(os.path.abspath(here))
+    best = None
+    t_end = clock() + deadline_s
+    for root in roots:
+        r, dmax = (root if isinstance(root, tuple) else (root, depth))
+        if not r or not os.path.isdir(r):
+            continue
+        stack, seen = [(r, 0)], 0
+        while stack and seen < max_dirs and clock() < t_end:
+            d, lvl = stack.pop()
+            seen += 1
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            for e in entries:
+                try:
+                    if e.is_file() and e.name == CARRY_OVER[0]:
+                        if os.path.normcase(os.path.abspath(d)) == here_n:
+                            continue
+                        with open(e.path, encoding="utf-8") as fh:
+                            st = json.load(fh)
+                        if not str(st.get("my_call") or st.get("callsign") or "").strip():
+                            continue
+                        mt = e.stat().st_mtime
+                        if best is None or mt > best[0]:
+                            best = (mt, d)
+                    elif e.is_dir(follow_symlinks=False) and lvl < dmax and not e.name.startswith((".", "$")) \
+                            and e.name.lower() not in ("windows", "program files", "program files (x86)",
+                                                       "programdata", "appdata", "node_modules", "build",
+                                                       "__pycache__", "site-packages", "_internal"):
+                        stack.append((e.path, lvl + 1))
+                except (OSError, ValueError):
+                    continue
+    return best[1] if best else None
+
+
+def carry_over_settings(here: str, env=None, platform: str = sys.platform) -> str:
+    """At the first start of an installed SARA FM (no settings yet): copy the
+    station's settings from the SARA FM used before. -> a line for the log."""
+    if os.path.exists(os.path.join(here, CARRY_OVER[0])):
+        return ""
+    env = os.environ if env is None else env
+    home = env.get("USERPROFILE") or os.path.expanduser("~")
+    roots = [(os.path.join(home, n), 4) for n in ("Downloads", "Desktop", "Documents")]
+    roots += [(os.path.join(home, "OneDrive", n), 3) for n in ("Desktop", "Documents")]
+    if env.get("LOCALAPPDATA"):                    # v0.9.229: the copy SARA-FM-Setup used to put there
+        roots.append((os.path.join(env["LOCALAPPDATA"], "Programs"), 1))
+    if platform.startswith("win"):
+        roots.append(("C:\\", 2))                 # C:\SARA-FM, C:\BPQ32\SARA-FM -- not the whole disk
+    print("SARA FM: first start here -- looking for an earlier SARA FM's settings (a few seconds)...",
+          flush=True)
+    src = find_previous_install(here, roots)
+    if not src:
+        return ""
+    import shutil
+    got = []
+    for name in CARRY_OVER:
+        s = os.path.join(src, name)
+        if os.path.isfile(s):
+            try:
+                shutil.copy2(s, os.path.join(here, name))
+                got.append(name)
+            except OSError:
+                pass
+    return (f"First start of this SARA FM: brought over the station's settings from {src} "
+            f"({', '.join(got)}).") if got else ""
+
 
 def app_dir() -> str:
     """Folder to keep logs in: next to SARA-FM.exe when running as the
@@ -254,6 +433,7 @@ class App(tk.Tk):
             call_fn=lambda: self.call_var.get() if hasattr(self, "call_var") else "")
         # v0.9.0 automatic speed selection (see link_adapt.py)
         self.link_stats = link_adapt.RxStats()
+        self.level_loop = link_adapt.LevelLoop()          # v0.9.239: the far station sets our level
         self.speed = link_adapt.SpeedController(on_change=self._on_speed_change)
         self.retx = link_adapt.RetransmitDetector()
         self.stale = link_adapt.StaleFrames()          # v0.9.61
@@ -289,7 +469,16 @@ class App(tk.Tk):
         self._dup_call_warned = False
         self._ping_win_seq = None
 
+        # v0.9.202: an installed SARA FM starts with the last one's settings
+        self._carried_over = ""
+        if getattr(sys, "frozen", False):
+            try:
+                self._carried_over = carry_over_settings(app_dir())
+            except Exception as e:
+                self._carried_over = f"Could not look for an earlier SARA FM's settings: {e}"
         self._build_ui()
+        if self._carried_over:
+            self.after(300, lambda: self._log(self._carried_over))
         # v0.9.38: SARA Chat (chat.py) -- shares the radio with BPQ32
         self.chat = chat.ChatEngine(lambda: self.call_var.get(), self._chat_transmit,
                                     can_send=self._chat_can_send, on_event=self._on_chat_event,
@@ -341,6 +530,14 @@ class App(tk.Tk):
         ttk.Entry(top, textvariable=self.gauge_title_var, width=30).grid(row=0, column=3, sticky="w")
         ttk.Label(top, text="(shown above the gauges in View > Gauges only)", foreground="#555").grid(
             row=1, column=2, columnspan=2, sticky="w", padx=(16, 4))
+        # v0.9.218 (K6IRF): a gateway answers SARA FM pings to its gateway callsign too (DV1UK-10,
+        # the one VARA FM callers use), so callers ping one callsign on both modems
+        ttk.Label(top, text="Also answer pings to:").grid(row=2, column=0, sticky="w", padx=4, pady=3)
+        self.ping_also_var = tk.StringVar(value="")
+        ttk.Entry(top, textvariable=self.ping_also_var, width=24).grid(row=2, column=1, columnspan=2, sticky="w")
+        ttk.Label(top, text="a gateway: its callsign with SSID (e.g. DV1UK-10), as VARA FM callers use it; "
+                            "several: separate with commas", foreground="#555").grid(
+            row=3, column=0, columnspan=4, sticky="w", padx=4)
 
         # v0.9.36: always the BPQ32/KISS bridge (the Ping/Pong Test mode is gone;
         # PING and Auto-Tune work while bridged, as in VARA FM)
@@ -355,6 +552,7 @@ class App(tk.Tk):
         ttk.Entry(row, textvariable=self.kiss_port_var, width=8).pack(side="left", padx=4)
         self.bridge_status_var = tk.StringVar(value="Bridge starts with Start.")
         ttk.Label(row, textvariable=self.bridge_status_var).pack(side="left", padx=8)
+        kiss_row = row                       # v0.9.221: the simple view keeps just this row
         row2 = ttk.Frame(bridge)
         row2.pack(fill="x", padx=4, pady=3)
         self.remote_kiss_var = tk.BooleanVar(value=False)
@@ -440,6 +638,14 @@ class App(tk.Tk):
         ttk.Label(row, text="  ask other stations not to send 16QAM / 64QAM Wide C here -- only if Slow PC "
                   "mode is on and 'sound card input lost' still appears", foreground="#555").pack(side="left")
 
+        # v0.9.239: the far station sets our level (after Aether FM, KK4ODA)
+        row = ttk.Frame(link)
+        row.pack(fill="x", padx=4, pady=(0, 3))
+        self.auto_level_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text="Automatic TX level", variable=self.auto_level_var,
+                        command=self._on_auto_level_change).pack(side="left")
+        ttk.Label(row, text="  in every session the other station measures our level and we follow it, "
+                  "for each station on its own (both need 0.9.239+)", foreground="#555").pack(side="left")
         row = ttk.Frame(link)
         row.pack(fill="x", padx=4, pady=(0, 3))
         self.scatter_var = tk.BooleanVar(value=False)
@@ -468,7 +674,13 @@ class App(tk.Tk):
         ttk.Checkbutton(digi, text="Gateway: show callers that come through a digipeater to BPQ32 as "
                                    "direct (SARA FM keeps the path)",
                         variable=self.gw_direct_var, command=self._save_settings).pack(anchor="w", padx=4, pady=(0, 3))
-        ttk.Button(sw, text="Close", command=lambda: self._close_dialog(sw)).pack(anchor="e", **pad)
+        # v0.9.221 (K6IRF): VARA FM users expect few settings -- the rest behind this box
+        self.advanced_var = tk.BooleanVar(value=False)
+        sw_bottom = ttk.Frame(sw)
+        sw_bottom.pack(fill="x", **pad)
+        ttk.Checkbutton(sw_bottom, text="Show advanced settings", variable=self.advanced_var,
+                        command=self._on_advanced_change).pack(side="left")
+        ttk.Button(sw_bottom, text="Close", command=lambda: self._close_dialog(sw)).pack(side="right")
 
         # ── Devices dialog ───────────────────────────────────────────
         dw = self.devices_win
@@ -485,7 +697,8 @@ class App(tk.Tk):
         ttk.Label(dev, text="PTT:").grid(row=2, column=0, sticky="w", padx=4, pady=2)
         self.ptt_var = tk.StringVar(value=PTT_VOX)
         ptt_combo = ttk.Combobox(dev, textvariable=self.ptt_var, width=12, state="readonly",
-                                 values=[PTT_VOX, PTT_CM108, PTT_RTS, PTT_DTR, PTT_PIGPIO])
+                                 values=[PTT_VOX, PTT_CM108, PTT_RTS, PTT_DTR, PTT_PIGPIO,
+                                         PTT_CIV, PTT_HAMLIB])
         ptt_combo.grid(row=2, column=1, sticky="w")
         ptt_combo.bind("<<ComboboxSelected>>", lambda e: self._on_ptt_method_change())
         ttk.Label(dev, text="RA-Board:").grid(row=3, column=0, sticky="w", padx=4, pady=2)
@@ -519,6 +732,110 @@ class App(tk.Tk):
         ttk.Entry(dev, textvariable=self.pi_gpio_var, width=6).grid(row=6, column=1, sticky="w")
         ttk.Label(dev, text="BCM number, for PTT = Pi GPIO", foreground="#555").grid(
             row=6, column=2, sticky="w", padx=4)
+        # v0.9.189: CAT keying through rigctld, for the radios that have no
+        # RTS/DTR line to key. The IC-7100 is the case that prompted this
+        # (DU2UXH): its USB port presents RTS and DTR but the radio does not
+        # use them -- the USB SEND menu item that makes an IC-7300 watch them
+        # does not exist on the 7100 -- so PTT there has to be a CAT command.
+        # The same is true of the IC-9700, the IC-705 and others.
+        #
+        # The controller has spoken rigctld since it was written: it sends
+        # "T 1" and "T 0" over TCP. It was simply never offered in the list,
+        # so the capability sat unreachable.
+        # v0.9.190: CI-V keying needs the same serial port field above, plus
+        # which radio is on it and how fast. Icom's default addresses are in
+        # the list; a radio whose address has been changed in its menu, or one
+        # not listed, takes a bare hex address instead.
+        ttk.Label(dev, text="CI-V radio:").grid(row=7, column=0, sticky="w", padx=4, pady=2)
+        self.civ_addr_var = tk.StringVar(value="IC-7100 (88)")
+        ttk.Combobox(dev, textvariable=self.civ_addr_var, width=18,
+                     values=ptt_mod.civ_labels()).grid(row=7, column=1, sticky="w")
+        self.civ_baud_var = tk.StringVar(value="19200")
+        ttk.Combobox(dev, textvariable=self.civ_baud_var, width=8,
+                     values=["4800", "9600", "19200", "38400", "115200"]).grid(
+                         row=7, column=2, sticky="w", padx=4)
+        ttk.Label(dev, text="and the serial port above, for PTT = CI-V",
+                  foreground="#555").grid(row=7, column=3, sticky="w", padx=4)
+        ttk.Label(dev, text="Hamlib (rigctld):").grid(row=8, column=0, sticky="w", padx=4, pady=2)
+        self.hamlib_host_var = tk.StringVar(value="127.0.0.1")
+        ttk.Entry(dev, textvariable=self.hamlib_host_var, width=14).grid(row=8, column=1, sticky="w")
+        self.hamlib_port_var = tk.StringVar(value="4532")
+        ttk.Entry(dev, textvariable=self.hamlib_port_var, width=6).grid(row=8, column=2, sticky="w", padx=4)
+        ttk.Label(dev, text="host and port, for PTT = HAMLIB", foreground="#555").grid(
+            row=8, column=3, sticky="w", padx=4)
+
+        # v0.9.194: VARA FM through VerityRF, as a second mode -- one radio,
+        # one sound card, one modem at a time (see vara_mode)
+        mm = ttk.LabelFrame(dw, text="Modem")
+        mm.pack(fill="x", **pad)
+        ttk.Label(mm, text="Mode:").grid(row=0, column=0, sticky="w", padx=4, pady=2)
+        self.modem_mode_var = tk.StringVar(value=vara_mode.DEFAULT_MODE)          # v0.9.202
+        mm_combo = ttk.Combobox(mm, textvariable=self.modem_mode_var, width=28, state="readonly",
+                                values=list(vara_mode.MODES))
+        mm_combo.grid(row=0, column=1, sticky="w")
+        mm_combo.bind("<<ComboboxSelected>>", lambda e: self._on_modem_mode_change())
+        ttk.Label(mm, text="VerityRF engine:").grid(row=1, column=0, sticky="w", padx=4, pady=2)
+        self.verityrf_path_var = tk.StringVar(value="")
+        ttk.Entry(mm, textvariable=self.verityrf_path_var, width=46).grid(row=1, column=1, columnspan=2,
+                                                                           sticky="w")
+        ttk.Button(mm, text="Check VerityRF", command=self._check_verityrf).grid(row=1, column=3, sticky="w",
+                                                                                 padx=4)
+        # v0.9.195: the VARA port, and SARA FM's sound card and PTT handed to VerityRF
+        ttk.Label(mm, text="VARA port:").grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self.vara_port_var = tk.StringVar(value=str(vara_mode.DEFAULT_VARA_PORT))
+        ttk.Entry(mm, textvariable=self.vara_port_var, width=7).grid(row=2, column=1, sticky="w")
+        ttk.Label(mm, text="Winlink Express / Pat / BPQ32 connect here (data port: the next one). Not the "
+                           "KISS port.", foreground="#555").grid(row=2, column=2, columnspan=2, sticky="w", padx=4)
+        # v0.9.208: VerityRF's transmit drive, on VARA FM's scale (its own default, -5 dB, overdrove K6IRF)
+        ttk.Label(mm, text="VARA drive level:").grid(row=7, column=0, sticky="w", padx=4, pady=2)
+        self.vara_drive_var = tk.StringVar(value=str(vara_mode.DEFAULT_VARA_DRIVE))
+        ttk.Spinbox(mm, from_=-30, to=0, increment=1, textvariable=self.vara_drive_var, width=5).grid(
+            row=7, column=1, sticky="w")
+        ttk.Label(mm, text="dB, as in VARA FM (Settings > TX drive). For stations without their own: VARA Tune "
+                           "saves the best level for each station it tunes to.", foreground="#555", wraplength=520,
+                  justify="left").grid(row=7, column=2, columnspan=2, sticky="w", padx=4)
+        self.vara_use_sara_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(mm, text="Use SARA FM's sound card and PTT for VerityRF (otherwise VerityRF's own "
+                                 "settings)", variable=self.vara_use_sara_var).grid(
+            row=3, column=0, columnspan=4, sticky="w", padx=4)
+        self.vara_remote_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(mm, text="Allow Winlink programs on other computers to use the VARA port (no password "
+                                 "on it: anyone who can reach this PC could key the radio)",
+                        variable=self.vara_remote_var).grid(row=4, column=0, columnspan=4, sticky="w", padx=4)
+        # v0.9.225: VerityRF only for a call (a program that stays on the VARA port: LinBPQ, BPQ32)
+        self.vara_on_call_var = tk.BooleanVar(value=sys.platform.startswith("linux"))
+        ttk.Checkbutton(mm, text="Auto: start VerityRF only when the VARA program makes a call (for LinBPQ / "
+                                 "BPQ32, which stay connected; this station can't be called on VARA FM)",
+                        variable=self.vara_on_call_var).grid(row=9, column=0, columnspan=4, sticky="w", padx=4)
+        # v0.9.197: VerityRF's own settings file, for a gateway where BPQ32 starts it
+        ttk.Button(mm, text="Set up VARA FM...", command=self._verityrf_setup).grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 4))
+        # v0.9.216: volunteer station or PAREDN gateway (gateway_role)
+        ttk.Label(mm, text="This station is:").grid(row=8, column=0, sticky="w", padx=4, pady=2)
+        self.role_var = tk.StringVar(value=self.ROLE_LABELS[gateway_role.ROLE_VOLUNTEER])
+        role_combo = ttk.Combobox(mm, textvariable=self.role_var, width=28, state="readonly",
+                                  values=list(self.ROLE_LABELS.values()))
+        role_combo.grid(row=8, column=1, sticky="w")
+        role_combo.bind("<<ComboboxSelected>>", lambda e: App._set_role(
+            self, {v: k for k, v in self.ROLE_LABELS.items()}.get(self.role_var.get(), gateway_role.ROLE_VOLUNTEER)))
+        ttk.Label(mm, text="Always on: SARA and VARA FM both listen all the time; Winlink Express's Packet and "
+                           "VARA FM sessions connect without restarting SARA FM. Gateway: BPQ32's VerityRF "
+                           "answers VARA FM on the same radio.", foreground="#555", wraplength=420, justify="left").grid(
+            row=8, column=2, columnspan=2, sticky="w", padx=4)
+        # v0.9.235: which of the station's radios this copy runs (VHF and UHF gateways)
+        ttk.Label(mm, text="Radio on this PC:").grid(row=10, column=0, sticky="w", padx=4, pady=2)
+        self.radio_var = tk.StringVar(value=self.RADIO_LABELS[1])
+        radio_combo = ttk.Combobox(mm, textvariable=self.radio_var, width=28, state="readonly",
+                                   values=list(self.RADIO_LABELS.values()))
+        radio_combo.grid(row=10, column=1, sticky="w")
+        radio_combo.bind("<<ComboboxSelected>>", lambda e: App._set_radio(
+            self, {v: k for k, v in self.RADIO_LABELS.items()}.get(self.radio_var.get(), 1)))
+        ttk.Button(mm, text="Add a second radio on this PC...", command=self._make_second_radio).grid(
+            row=10, column=2, sticky="w", padx=4)
+        ttk.Label(mm, text="VerityRF engine blank: SARA FM looks next to itself, in a 'verityrf' folder there, on "
+                           "the PATH and where VerityRF installs. In VARA mode SARA FM's own modem, Chat, "
+                           "Terminal and Ping are off.", foreground="#555", wraplength=620,
+                  justify="left").grid(row=5, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 3))
 
         lv = ttk.LabelFrame(dw, text="Levels and timing")
         lv.pack(fill="x", **pad)
@@ -570,6 +887,15 @@ class App(tk.Tk):
         # v0.9.93: moved here from the Settings menu -- e.g. after replugging the RA-Board
         ttk.Button(dbtn, text="Restart SARA FM",
                    command=lambda: self._restart(why="Restart from Settings > Devices")).pack(side="right", padx=6)
+        ttk.Checkbutton(dbtn, text="Show advanced settings", variable=self.advanced_var,
+                        command=self._on_advanced_change).pack(side="left")
+        # v0.9.221: what the simple view shows -- the rest waits for "Show advanced settings"
+        self._simple_layout = []
+        for box, keep in ((sw, (top, bridge, sw_bottom)), (bridge, (kiss_row,)), (dw, (dev, dbtn))):
+            self._simple_layout.append(
+                (box, [(w, {k: v for k, v in w.pack_info().items() if k != "in"}, w in keep)
+                       for w in box.pack_slaves()]))
+        App._apply_advanced(self)
 
         # ── Main window ──────────────────────────────────────────────
         # v0.9.34: two views, like VARA FM. "Gauges only" is a short strip
@@ -601,40 +927,27 @@ class App(tk.Tk):
         # gauge row (both views)
         self.gauge_row = ttk.Frame(self)
         self.gauge_row.pack(fill="x", padx=6, pady=(4, 2))
-        # v0.9.36: title line above the gauges (Gauges-only view; SARA Setup sets it)
-        self.gauge_title_lbl = tk.Label(self, textvariable=self.gauge_title_var,
-                                        font=("TkDefaultFont", 13, "bold"), anchor="center")
+        # v0.9.202: the gauge title (SARA Setup) goes in the window's title bar, next
+        # to the version, instead of a line of its own above the gauges
         self.gauge_title_var.trace_add("write", lambda *a: self._apply_gauge_title())
-        G = gauges.AnalogMeter
-        self.gauge = G(self.gauge_row, width=210, height=140, target_db=tuning.TARGET_LEVEL_DBFS,
-                       target_window_db=tuning.TARGET_WINDOW_DB, title="RX LEVEL", unit="dBFS",
-                       caption="Last frame: ---")
-        self.gauge.pack(side="left", padx=(0, 4))
-        self.snr_gauge = G(self.gauge_row, width=210, height=140, lo_db=0, hi_db=40, title="S/N",
-                           unit="dB", majors=(0, 10, 20, 30, 40),
-                           zones=[(0, 8, G.RED), (8, 12, G.AMBER), (12, 40, G.GREEN)],
-                           caption="S/N ---")
-        self.snr_gauge.pack(side="left", padx=4)
-        self.speed_gauge = G(self.gauge_row, width=210, height=140, lo_db=0, hi_db=3000, title="SPEED",
-                             unit="bps", majors=(0, 500, 1000, 1500, 2000, 2500, 3000),
-                             zones=[], label_fmt=lambda v: f"{v / 1000:g}k" if v else "0",
-                             caption="idle")
-        self.speed_gauge.pack(side="left", padx=4)
-        lamps = ttk.Frame(self.gauge_row)
+        self.lamps_frame = lamps = ttk.Frame(self.gauge_row)
+        App._make_gauges(self, "flex")
         lamps.pack(side="left", fill="y", padx=(8, 0))
+        # v0.9.202: lamps two by two -- the Flex-style gauges are half as tall
         self.tx_lamp = gauges.Lamp(lamps, "TX", "#e03131")
-        self.tx_lamp.pack(anchor="w", pady=2)
+        self.tx_lamp.grid(row=0, column=0, sticky="w", pady=2)
         self.rx_lamp = gauges.Lamp(lamps, "RX", "#2f9e44")
-        self.rx_lamp.pack(anchor="w", pady=2)
+        self.rx_lamp.grid(row=0, column=1, sticky="w", pady=2)
         dcd_l = gauges.Lamp(lamps, "DCD", "#3c3")
-        dcd_l.pack(anchor="w", pady=2)
+        dcd_l.grid(row=1, column=0, sticky="w", pady=2)
         # DCD (v0.7.7): the existing code colours self._dcd_dot on self.dcd_lamp
         self.dcd_lamp, self._dcd_dot = dcd_l, dcd_l._dot
         self.tcp_lamp = gauges.Lamp(lamps, "TCP", "#3c3")      # a KISS client is connected
-        self.tcp_lamp.pack(anchor="w", pady=2)
+        self.tcp_lamp.grid(row=1, column=1, sticky="w", pady=2)
+        # v0.9.202: "TX anyway" is no longer shown under the lamps (K6IRF: clutter);
+        # the button still exists for the code that enables it, and the web page has it
         self.dcd_override_btn = ttk.Button(lamps, text="TX anyway", width=10, command=self._dcd_override,
                                            state="disabled")
-        self.dcd_override_btn.pack(anchor="w", pady=(4, 0))
 
         info = ttk.Frame(self)
         self.signal_var = tk.StringVar(value="Last frame: (none yet)")
@@ -731,6 +1044,12 @@ class App(tk.Tk):
                            command=lambda: self._apply_view("full"))
         vw.add_radiobutton(label="Gauges only", value="gauges",
                            variable=self.view_var, command=lambda: self._apply_view("gauges"))
+        vw.add_separator()                                       # v0.9.202
+        self.gauge_style_var = tk.StringVar(value="flex")
+        vw.add_radiobutton(label="Gauges: Flex-style bars", value="flex", variable=self.gauge_style_var,
+                           command=lambda: App._set_gauge_style(self, "flex"))
+        vw.add_radiobutton(label="Gauges: classic needles", value="classic", variable=self.gauge_style_var,
+                           command=lambda: App._set_gauge_style(self, "classic"))
         mb.add_cascade(label="View", menu=vw)
         mb.add_command(label="Ping", command=self._open_ping_window)
         lg = tk.Menu(mb, tearoff=0)
@@ -760,16 +1079,384 @@ class App(tk.Tk):
         self.config(menu=mb)
 
     def _apply_gauge_title(self):
-        """v0.9.36: show the title line above the gauges in the Gauges-only
-        view when one is set; hide it otherwise."""
-        lbl = getattr(self, "gauge_title_lbl", None)
-        if lbl is None:
+        """v0.9.202: the gauge title (SARA Setup) shows in the title bar next
+        to the version -- in both views -- rather than as a line of its own
+        above the gauges, which made the window taller."""
+        t = self.gauge_title_var.get().strip() if hasattr(self, "gauge_title_var") else ""
+        try:
+            self.title(f"SARA FM  ({ofdm.VERSION})" + (f"  \u2014  {t}" if t else ""))
+        except Exception:
+            pass
+
+    def _apply_role(self, st: dict, here: str = None):
+        """v0.9.216: the station's role from its settings, or -- first start
+        after SARA-FM-Setup -- the installer's answer (gateway_role)."""
+        here = here or app_dir()
+        role = st.get("station_role")
+        if role in gateway_role.ROLES:
+            self.station_role = role
+            self.radio_lock_name = str(st.get("radio_lock") or "")
+            self.watch_verityrf = bool(st.get("watch_verityrf", False))
+            App._show_role(self)
+            return None
+        role, preset = gateway_role.role_to_apply(st, here)
+        self.station_role = role or gateway_role.ROLE_VOLUNTEER
+        self.radio_lock_name = App._radio_lock_for(self, (preset or {}).get("radio_lock", ""))
+        self.watch_verityrf = bool((preset or {}).get("watch_verityrf", False))
+        App._show_role(self)
+        if role is None:
+            return None
+        if "modem_mode" in preset and hasattr(self, "modem_mode_var"):
+            self.modem_mode_var.set(preset["modem_mode"])
+        if role == gateway_role.ROLE_GATEWAY and getattr(self, "gateway_var", None) is not None:
+            self.gateway_var.set(True)          # one set of levels for every caller (v0.9.78)
+        if role == gateway_role.ROLE_GATEWAY:
+            self.after(400, lambda: self._log(
+                "PAREDN gateway: SARA FM answers SARA FM callers (Modem: SARA); BPQ32's VerityRF answers "
+                "VARA FM callers on the same radio. The two take turns keying it (radio lock "
+                f"{self.radio_lock_name}), and VerityRF's sessions show here."))
+        if role == gateway_role.ROLE_ALWAYS_ON:
+            self.after(400, lambda: App._always_on_hello(self))
+        try:
+            self.after(1000, self._save_settings)
+        except Exception:
+            pass
+        return role
+
+    # ── v0.9.235: a station with two radios (VHF and UHF) ───────────────
+    def _radio_lock_for(self, name) -> str:
+        """The gateway's radio lock, one per radio: PAREDN-RADIO, PAREDN-RADIO-2."""
+        name = str(name or "")
+        if name == gateway_role.RADIO_LOCK_NAME:
+            return gateway_role.lock_name(getattr(self, "radio_number", 1))
+        return name
+
+    def _apply_radio(self, st: dict, here: str = None):
+        """Which of the station's radios this copy runs: its settings, else the
+        folder's station-radio.txt (written when the second copy was made). A
+        copy new to radio 2 moves its VARA port (8400) and, if it still has the
+        first copy's default, its KISS port, so the two copies share nothing."""
+        n = st.get("radio_number")
+        known = n in gateway_role.RADIOS
+        if not known:
+            n = gateway_role.read_install_radio(here or app_dir())
+        self.radio_number = n
+        if known or n <= 1:
             return
-        want = getattr(self, "_view", "full") == "gauges" and bool(self.gauge_title_var.get().strip())
-        if want and lbl.winfo_manager() != "pack":
-            lbl.pack(before=self.gauge_row, fill="x", padx=6, pady=(4, 0))
-        elif not want:
-            lbl.pack_forget()
+        vp = getattr(self, "vara_port_var", None)
+        if vp is not None and str(vp.get()).strip() in ("", str(vara_mode.DEFAULT_VARA_PORT)):
+            vp.set(str(gateway_role.vara_port_for(n)))
+        kp = getattr(self, "kiss_port_var", None)
+        if kp is not None and str(kp.get()).strip() in ("", str(bpq_bridge.DEFAULT_PORT)):
+            kp.set(str(bpq_bridge.DEFAULT_PORT + n - 1))
+        try:
+            self.after(500, lambda: self._log(
+                f"This copy of SARA FM runs the station's radio {n}: VARA port "
+                f"{App._vara_port(self)}, KISS port {self.kiss_port_var.get()}"
+                + (f", radio lock {gateway_role.lock_name(n)}" if getattr(self, "station_role", None)
+                   == gateway_role.ROLE_GATEWAY else "") + ". Pick this radio's sound card and RA-Board "
+                "in Settings > Devices."))
+            self.after(1500, self._save_settings)
+        except Exception:
+            pass
+
+    def _set_radio(self, n: int):
+        """Settings > Devices > Modem > Radio on this PC."""
+        if n not in gateway_role.RADIOS or n == getattr(self, "radio_number", 1):
+            return
+        old = getattr(self, "radio_number", 1)
+        self.radio_number = n
+        vp = getattr(self, "vara_port_var", None)
+        if vp is not None and str(vp.get()).strip() == str(gateway_role.vara_port_for(old)):
+            vp.set(str(gateway_role.vara_port_for(n)))
+        if getattr(self, "radio_lock_name", "") == gateway_role.lock_name(old):
+            self.radio_lock_name = gateway_role.lock_name(n)
+        App._stop_gateway_watch(self)
+        self._log(f"This copy now runs radio {n}: VARA port {App._vara_port(self)}"
+                  + (f", radio lock {self.radio_lock_name}" if getattr(self, "radio_lock_name", "") else "")
+                  + ". Check the KISS port (each radio's copy needs its own), then Stop and Start the modem.")
+        self._save_settings()
+
+    def _make_second_radio(self):
+        """Settings > Devices > Modem > Add a second radio on this PC: a copy of
+        this SARA FM in C:\\SARA-FM-2 for the station's other radio."""
+        import second_radio
+        if not getattr(sys, "frozen", False) or not sys.platform.startswith("win"):
+            messagebox.showinfo("SARA FM", "A second radio's copy is made from the installed SARA FM on "
+                                "Windows. Elsewhere, copy the SARA FM folder and put a file called "
+                                f"{gateway_role.RADIO_FILE} in the copy holding the number 2.")
+            return
+        if getattr(self, "radio_number", 1) != 1:
+            messagebox.showinfo("SARA FM", "This copy is already the second radio's.")
+            return
+        dest = gateway_role.SECOND_RADIO_DIR_WIN
+        if not messagebox.askyesno(
+                "Add a second radio",
+                f"Make a copy of SARA FM in {dest} for this station's second radio (e.g. UHF)?\n\n"
+                f"It gets its own settings: VARA port {gateway_role.vara_port_for(2)}, KISS port "
+                f"{bpq_bridge.DEFAULT_PORT + 1} (change it to the one BPQ32 uses), its own sound card and "
+                "RA-Board"
+                + (f", radio lock {gateway_role.lock_name(2)}, and it starts with Windows"
+                   if getattr(self, "station_role", None) == gateway_role.ROLE_GATEWAY else "")
+                + ".\n\nSARA-FM-Setup updates both copies from then on."):
+            return
+        gw = getattr(self, "station_role", None) == gateway_role.ROLE_GATEWAY
+        made, why = second_radio.make(app_dir(), dest, role=getattr(self, "station_role", None) or "volunteer",
+                                      startup=gw)
+        if why:
+            self._log(f"Second radio: {why}")
+            messagebox.showerror("SARA FM", why)
+            return
+        self._log(f"Second radio: SARA FM copied to {dest}" + (" (starts with Windows)" if gw else "")
+                  + ". Starting it -- pick the second radio's sound card and RA-Board there"
+                  + (", then Set up VARA FM for its own VerityRF." if gw else "."))
+        try:
+            second_radio.launch(made)
+        except OSError as e:
+            self._log(f"Second radio: could not start {made}: {e}")
+
+    def _show_role(self):
+        rd = getattr(self, "radio_var", None)                       # v0.9.235
+        if rd is not None:
+            rd.set(self.RADIO_LABELS.get(getattr(self, "radio_number", 1), self.RADIO_LABELS[1]))
+        rv = getattr(self, "role_var", None)
+        if rv is not None:
+            rv.set(self.ROLE_LABELS.get(getattr(self, "station_role", None) or gateway_role.ROLE_VOLUNTEER,
+                                        self.ROLE_LABELS[gateway_role.ROLE_VOLUNTEER]))
+
+    def _set_role(self, role: str):
+        """v0.9.216: Settings > Devices > Modem > This station is."""
+        if role not in gateway_role.ROLES or role == getattr(self, "station_role", None):
+            return
+        if role == gateway_role.ROLE_ALWAYS_ON:                  # v0.9.243
+            why = gateway_role.always_on_problem(getattr(getattr(self, "ptt_var", None), "get", lambda: "")())
+            if why:
+                self._log("Always on: " + why)
+                try:
+                    messagebox.showinfo("SARA FM", why)
+                except Exception:
+                    pass
+                App._show_role(self)
+                return
+            mode = App._modem_mode(self) if hasattr(self, "modem_mode_var") else vara_mode.DEFAULT_MODE
+            if vara_mode.is_auto(mode) or vara_mode.is_vara(mode):
+                self.own_vrf_bw = vara_mode.bandwidth(mode)     # VARA FM narrow or wide, as Auto had it
+        old = getattr(self, "station_role", None)
+        self.station_role = role
+        App._show_role(self)
+        preset = gateway_role.preset_for(role)
+        self.radio_lock_name = App._radio_lock_for(self, preset["radio_lock"])
+        self.watch_verityrf = preset["watch_verityrf"]
+        gv = getattr(self, "gateway_var", None)
+        if gv is not None:
+            gv.set(role == gateway_role.ROLE_GATEWAY)   # v0.9.217: one set of levels for every caller
+        if old == gateway_role.ROLE_ALWAYS_ON:
+            App._own_vrf_stop(self)
+        # v0.9.218 (DW1IRF): back to a volunteer station -> Auto again, or Winlink Express's VARA FM
+        # session finds nothing on port 8300 ("cannot open connection")
+        if role == gateway_role.ROLE_VOLUNTEER and hasattr(self, "modem_mode_var") \
+                and App._modem_mode(self) == vara_mode.MODE_SARA:
+            self.modem_mode_var.set(vara_mode.MODE_AUTO_WIDE if getattr(self, "own_vrf_bw", "narrow") == "wide"
+                                    else vara_mode.DEFAULT_MODE)
+            try:
+                self._on_modem_mode_change()
+            except Exception:
+                pass
+        if gateway_role.shares_radio(role) and hasattr(self, "modem_mode_var") \
+                and App._modem_mode(self) != vara_mode.MODE_SARA:
+            self.modem_mode_var.set(vara_mode.MODE_SARA)
+            try:
+                self._on_modem_mode_change()
+            except Exception:
+                pass
+        if role == gateway_role.ROLE_ALWAYS_ON:
+            App._always_on_hello(self)
+            self._log("Restart the modem (Stop, Start) for the radio lock to take effect; VerityRF then starts "
+                      "beside SARA's modem by itself.")
+        else:
+            self._log(f"This station: {'PAREDN gateway' if role == gateway_role.ROLE_GATEWAY else 'volunteer station'}"
+                      + (f" (radio lock {self.radio_lock_name}, watching BPQ32's VerityRF). Restart the modem "
+                         f"(Stop, Start) for the radio lock to take effect." if self.radio_lock_name else "."))
+        if not self.watch_verityrf:
+            App._stop_gateway_watch(self)
+        self._save_settings()
+
+    def _always_on_hello(self):
+        port = App._vara_port(self)
+        self._log(f"Always on: SARA FM keeps both modems listening on this radio -- SARA on KISS port "
+                  f"{self.kiss_port_var.get() if hasattr(self, 'kiss_port_var') else ''}, and its own VerityRF "
+                  f"(VARA FM {getattr(self, 'own_vrf_bw', 'narrow')}) on VARA port {port}. They take turns keying "
+                  f"it (radio lock {self.radio_lock_name}). In Winlink Express, open Packet or VARA FM sessions "
+                  f"as you like with SARA FM left running; turn off the sessions' auto-launch (SARA FM is already "
+                  f"running), and VARA FM's own TNC address stays 127.0.0.1 port {port}.")
+
+    # ── v0.9.243: an always-on volunteer station's own VerityRF ──────
+    def _is_always_on(self) -> bool:
+        return getattr(self, "station_role", None) == gateway_role.ROLE_ALWAYS_ON
+
+    def _own_vrf_make(self):
+        """Start the always-on VerityRF (gateway_role.Keeper calls this) -> the engine."""
+        exe = self._verityrf_exe()
+        if exe is None:
+            raise RuntimeError("its engine (verityrf.exe) is not in SARA FM's verityrf folder")
+        why = gateway_role.always_on_problem(getattr(getattr(self, "ptt_var", None), "get", lambda: "")())
+        if why:
+            raise RuntimeError(why)
+        ok_lock = getattr(self, "_gw_lock_ok", {})
+        if exe not in ok_lock:
+            import verityrf_setup
+            ok_lock[exe] = verityrf_setup.knows_radio_lock(verityrf_setup.print_config(exe))
+            self._gw_lock_ok = ok_lock
+        if not ok_lock[exe]:
+            raise RuntimeError(f"{exe} has no radio lock (PAREDN's 0.1.28-paredn.2 or later has it), so it "
+                               f"could transmit over SARA FM")
+        self._vara_inner = None
+        extra, env, problems = App._vara_sara_args(self, exe)
+        if problems:
+            raise RuntimeError("SARA FM's settings can't be handed to it: " + " ".join(problems))
+        port = App._vara_port(self)
+        extra = gateway_role.always_on_args(extra, port, gateway_role.status_port(port))
+        env = dict(env, VERITYRF_PTT_RADIO_LOCK=self.radio_lock_name or gateway_role.RADIO_LOCK_NAME)
+        bw = getattr(self, "own_vrf_bw", "narrow")
+        mode = vara_mode.MODE_VARA_WIDE if bw == "wide" else vara_mode.MODE_VARA_NARROW
+        v = vara_mode.VerityEngine(exe, mode, extra_args=extra, env=env)
+        v.start()
+        self._log(f"VARA FM: VerityRF running on VARA port {port} (VARA FM {bw}), beside SARA's modem: "
+                  f"{vara_mode.command_text(v.cmd)}")
+        return v
+
+    def _own_vrf_poll(self):
+        """About once a second: keep the always-on VerityRF running while SARA's modem runs."""
+        k = getattr(self, "_own_vrf", None)
+        if not App._is_always_on(self) or self.engine is None:
+            if k is not None and k.engine is not None:
+                App._own_vrf_stop(self)
+            return
+        if k is None:
+            k = self._own_vrf = gateway_role.Keeper(lambda: App._own_vrf_make(self))
+        idle = (not getattr(self.engine, "_ptt_keyed", False)
+                and getattr(self, "_gw_ping_engine", None) is None
+                and getattr(self, "_vping", None) is None)
+        for ln in k.poll(idle):
+            self._log(ln)
+        if k.engine is not None:
+            App._drain_vara(self, k.engine)
+
+    def _own_vrf_stop(self):
+        k = getattr(self, "_own_vrf", None)
+        if k is None or k.engine is None:
+            return
+        e = k.engine
+        how = k.stop()
+        try:
+            App._drain_vara(self, e)
+        except Exception:
+            pass
+        self._log(f"VARA FM: VerityRF stopped ({how or 'done'}).")
+
+    def _poll_gateway(self):
+        """v0.9.216: on a gateway, BPQ32's VerityRF: its sessions in the log,
+        and its lamps and gauges while it is linked or transmitting."""
+        if not getattr(self, "watch_verityrf", False) or getattr(self, "vara", None) is not None:
+            App._stop_gateway_watch(self)
+            return
+        App._own_vrf_poll(self)                                   # v0.9.243
+        w = getattr(self, "_gw_watch", None)
+        aon = App._is_always_on(self)
+        if w is None:
+            if not aon and not getattr(self, "_gw_drive_checked", False):     # v0.9.237: once a run
+                self._gw_drive_checked = True
+                try:
+                    msg = gateway_role.drive_warning(radio=getattr(self, "radio_number", 1))
+                except Exception:
+                    msg = None
+                if msg:
+                    self._log(msg)
+            w = self._gw_watch = gateway_role.GatewayWatch(           # v0.9.235: this radio's VerityRF
+                port=gateway_role.status_port(App._vara_port(self)),
+                role=getattr(self, "station_role", None) or gateway_role.ROLE_GATEWAY).start()
+        lines, st = w.poll()
+        for ln in ([] if aon else lines):           # v0.9.243: SARA FM's own VerityRF logs its sessions itself
+            self._log(ln)
+        if gateway_role.GatewayWatch.busy(st):
+            App._vara_live(self, w)
+            self._gw_showing = True
+        elif getattr(self, "_gw_showing", False):
+            self._gw_showing = False
+            App._speed_reset(self)
+
+    def _stop_gateway_watch(self):
+        w, self._gw_watch = getattr(self, "_gw_watch", None), None
+        if w is not None:
+            w.stop()
+
+    def _auto_once(self, st: dict, here: str = None):
+        """v0.9.203 (K6IRF): settings brought into an installed SARA FM still
+        said Modem: SARA (the only choice before 0.9.199), so Auto never came
+        up. An installed copy -- the volunteers' SARA FM -- switches a saved
+        SARA to Auto narrow, once. Gateways run from the zip, keep their
+        setting, and keep VARA FM's port 8300 free."""
+        here = here or app_dir()
+        if st.get("auto_once_done") or not is_installed_copy(here):
+            return False
+        if gateway_role.shares_radio(getattr(self, "station_role", None)):     # v0.9.216, v0.9.243
+            return False
+        self._auto_once_done = True
+        if st.get("modem_mode") not in (None, vara_mode.MODE_SARA):
+            return False
+        self.modem_mode_var.set(vara_mode.DEFAULT_MODE)
+        self.after(400, lambda: self._log(
+            f"Modem set to {vara_mode.DEFAULT_MODE} (once, for this installed SARA FM): Winlink Express's Packet "
+            f"and VARA FM sessions both work with it. Settings > Devices > Modem to change it."))
+        try:
+            self.after(1000, self._save_settings)
+        except Exception:
+            pass
+        return True
+
+    def _make_gauges(self, style: str):
+        """v0.9.202: the three meters, Flex-style bars or the classic needles
+        (View > Gauge style). Rebuilt in place; the lamps stay."""
+        G = gauges.GAUGE_STYLES.get(style, gauges.FlexMeter)
+        for name in ("gauge", "snr_gauge", "speed_gauge"):
+            old = getattr(self, name, None)
+            if old is not None:
+                try:
+                    old.destroy()
+                except Exception:
+                    pass
+        flex = G is gauges.FlexMeter
+        size = dict(width=240, height=76) if flex else dict(width=210, height=140)
+        lamps = getattr(self, "lamps_frame", None)
+        place = dict(side="left", padx=(0, 4))
+        if lamps is not None and lamps.winfo_manager():
+            place["before"] = lamps
+        self.gauge = G(self.gauge_row, target_db=tuning.TARGET_LEVEL_DBFS,
+                       target_window_db=tuning.TARGET_WINDOW_DB, title="RX LEVEL", unit="dBFS",
+                       caption="Last frame: ---", **size)
+        self.gauge.pack(**place)
+        self.snr_gauge = G(self.gauge_row, lo_db=0, hi_db=40, title="S/N",
+                           unit="dB", majors=(0, 10, 20, 30, 40),
+                           zones=[(0, 8, G.RED), (8, 12, G.AMBER), (12, 40, G.GREEN)],
+                           caption="S/N ---", **size)
+        self.snr_gauge.pack(**dict(place, padx=4))
+        hi, majors = vara_mode.SPEED_SCALES[0]
+        self.speed_gauge = G(self.gauge_row, lo_db=0, hi_db=hi, title="SPEED",
+                             unit="bps", majors=majors,
+                             zones=[], label_fmt=lambda v: (f"{v / 1000:g}k" if v else "0"),
+                             caption="idle", **size)
+        self.speed_gauge.pack(**dict(place, padx=4))
+        self._gauge_style = "flex" if flex else "classic"
+
+    def _set_gauge_style(self, style: str):
+        App._make_gauges(self, style)
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+        if getattr(self, "_view", "full") == "gauges":
+            self.update_idletasks()
+            self.geometry("")
 
     def _apply_view(self, view: str, resize: bool = True):
         """v0.9.34: 'full' or 'gauges' (only the meter strip and status bar)."""
@@ -834,11 +1521,22 @@ class App(tk.Tk):
                 return None
         return tuple(g(n) for n in ("call_var", "in_dev_var", "out_dev_var", "ptt_var", "ra_board_var",
                                     "gpio_pin_var", "serial_port_var", "pi_gpio_var", "kiss_port_var",
-                                    "remote_kiss_var", "kiss_allow_var", "slow_pc_var"))
+                                    "remote_kiss_var", "kiss_allow_var", "slow_pc_var",
+                                    # v0.9.189: a changed rigctld host or port has to reopen
+                                    # PTT, or the new value sits in the settings doing nothing
+                                    # until someone restarts by hand.
+                                    "hamlib_host_var", "hamlib_port_var",
+                                    "civ_addr_var", "civ_baud_var",
+                                    # v0.9.194: switching modem means stopping one, starting the other
+                                    "modem_mode_var", "verityrf_path_var",
+                                    "vara_port_var", "vara_use_sara_var", "vara_remote_var",
+                                    "vara_drive_var"))                       # v0.9.208
 
     def _setup_missing(self) -> str:
         if not self.call_var.get().strip():
             return "callsign"
+        if vara_mode.is_vara(App._modem_mode(self)):
+            return ""          # v0.9.194: VerityRF has its own sound card settings
         try:
             int(self.in_dev_var.get().split(":")[0])
             int(self.out_dev_var.get().split(":")[0])
@@ -849,7 +1547,7 @@ class App(tk.Tk):
     def _auto_start(self):
         """When SARA FM opens: start at once if the station is set up;
         otherwise open the settings that are missing (no error box)."""
-        if self.engine is not None:
+        if App._running(self):
             return
         missing = self._setup_missing()
         if missing == "callsign":
@@ -862,7 +1560,43 @@ class App(tk.Tk):
                       "SARA FM starts by itself when you close that window.")
             self._show_dialog(self.devices_win)
             return
+        if not vara_mode.is_auto(App._modem_mode(self)):
+            d = App._take_early_door(self)                      # v0.9.204: not Auto after all
+            if d is not None:
+                d.stop()
+        if vara_mode.is_auto(App._modem_mode(self)):
+            # v0.9.200, field (K6IRF): Winlink Express's VARA FM session launches
+            # SARA FM and tries the VARA port at once -- before SARA's own modem
+            # had started and opened it ("cannot open connection to VARA FM TNC
+            # command port"). So the VARA port opens first, and SARA starts
+            # only if no VARA program has turned up meanwhile.
+            App._door_open(self)
+            if getattr(self, "door", None) is not None and not self.door.events.empty():
+                App._poll_door(self)                            # a VARA session is already waiting
+                if getattr(self, "vara", None) is not None:
+                    return
+            self._auto_pending = True
+            try:
+                self.status_var.set("Starting — Auto")
+                self.connect_btn.configure(text="Stop")
+            except Exception:
+                pass
+            self.after(self.AUTO_SARA_DELAY_MS, lambda: App._auto_start_sara(self))
+            return
         self._connect()
+
+    AUTO_SARA_DELAY_MS = 1500
+
+    def _auto_start_sara(self):
+        if not getattr(self, "_auto_pending", False):           # Stop pressed meanwhile
+            return
+        self._auto_pending = False
+        if getattr(self, "door", None) is not None:
+            App._poll_door(self)                                # a VARA program already here?
+            if getattr(self, "vara", None) is not None or self.door.active:
+                return
+        if self.engine is None and getattr(self, "vara", None) is None:
+            self._connect()                                     # (retries the VARA port if it was taken)
 
     # v0.9.89: a shortcut in the Windows Startup folder, so a gateway PC has
     # SARA FM running (and waiting for BPQ32 / Winlink Express) after a reboot
@@ -911,7 +1645,7 @@ class App(tk.Tk):
 
     def _restart(self, why: str):
         self._log(f"{why}: restarting the sound card, PTT and KISS port.")
-        if self.engine is not None:
+        if App._running(self) or getattr(self, "vara", None) is not None:
             self._disconnect()
         self._auto_start()
 
@@ -925,13 +1659,14 @@ class App(tk.Tk):
         closing a window started the real modem in the middle of a test."""
         if not getattr(self, "_autorun", False):
             return
-        if self.engine is None:
+        if not App._running(self):
             if not self._setup_missing():
                 self._auto_start()
             return
         if self._engine_sig() == getattr(self, "_run_sig", None):
             return
-        if self._session_busy():
+        v = getattr(self, "vara", None)
+        if self._session_busy() or (v is not None and v.running and v.peer):    # v0.9.194
             if not getattr(self, "_restart_waiting", False):
                 self._restart_waiting = True
                 self._log("Settings changed: SARA FM restarts when the Winlink session is idle.")
@@ -1242,6 +1977,9 @@ class App(tk.Tk):
         call = call.split("  --  ", 1)[0].strip().upper()
         if not call or call == "*":
             return
+        ll = App._ll(self)
+        if ll is not None:
+            ll.forget(call)            # v0.9.239: a fresh TX level -- the automatic offset starts again
         t = self._find_target(call)
         if t is None:
             t = [call, "", None]
@@ -1461,6 +2199,44 @@ class App(tk.Tk):
                                        "(Settings > Devices > Serial port).")
                 return None
             return {"port": port}
+        if method == PTT_CIV:
+            port = self.serial_port_var.get().strip()
+            if not port:
+                messagebox.showwarning("Serial port", "Pick the radio's CAT / CI-V port "
+                                       "(Settings > Devices > Serial port). On an Icom with "
+                                       "one USB lead this is the same port your other software "
+                                       "uses for CAT.")
+                return None
+            addr = ptt_mod.civ_address_from(self.civ_addr_var.get()
+                                            if hasattr(self, "civ_addr_var") else "")
+            if addr is None:
+                messagebox.showwarning("CI-V radio", "Choose the radio, or type its CI-V "
+                                       "address in hex (the IC-7100's default is 88).")
+                return None
+            try:
+                baud = int((self.civ_baud_var.get() or "19200").strip())
+            except (ValueError, AttributeError):
+                messagebox.showwarning("CI-V", "The CI-V speed must be a number, e.g. 19200. "
+                                       "It has to match the radio's own CI-V baud setting.")
+                return None
+            return {"port": port, "baudrate": baud, "civ_address": addr}
+        if method == PTT_HAMLIB:
+            host = (self.hamlib_host_var.get().strip()
+                    if hasattr(self, "hamlib_host_var") else "")
+            raw = (self.hamlib_port_var.get().strip()
+                   if hasattr(self, "hamlib_port_var") else "")
+            if not host:
+                messagebox.showwarning("Hamlib", "Enter the host rigctld is running on "
+                                       "(127.0.0.1 if it is this machine) in "
+                                       "Settings > Devices.")
+                return None
+            try:
+                port = int(raw or 4532)
+            except ValueError:
+                messagebox.showwarning("Hamlib", "The rigctld port must be a number "
+                                       "(4532 unless you changed it).")
+                return None
+            return {"hamlib_host": host, "hamlib_port": port}
         if method == PTT_PIGPIO:
             try:
                 return {"pi_gpio_pin": int(self.pi_gpio_var.get().strip())}
@@ -1490,6 +2266,22 @@ class App(tk.Tk):
     # ── logging helper ───────────────────────────────────────────────
     LOG_MAX_LINES = 3000
     LOG_KEEP_LINES = 2000
+
+    def _log_from_thread(self, msg: str):
+        """v0.9.216: a log line from a worker thread (the PTT's radio lock):
+        Tk's widgets only from Tk's thread, so it waits for the next poll."""
+        q = getattr(self, "_thread_log", None)
+        if q is None:
+            q = self._thread_log = queue.Queue()
+        q.put(str(msg))
+
+    def _drain_thread_log(self):
+        q = getattr(self, "_thread_log", None)
+        while q is not None:
+            try:
+                self._log(q.get_nowait())
+            except queue.Empty:
+                break
 
     def _log(self, msg: str):
         self.log_box.configure(state="normal")
@@ -1544,26 +2336,79 @@ class App(tk.Tk):
     def _ptt_watchdog(self):
         """If a PTT release failed (see ptt.PTTController.release_failed),
         keep retrying about once a second while nothing is transmitting, and
-        warn clearly until it succeeds (v0.8.9)."""
+        warn clearly until it succeeds (v0.8.9).
+
+        v0.9.193: also the PTT of a modem that has been STOPPED, or of a PTT
+        test, whose release failed (_adopt_stuck_ptt). Field (DW3IRF,
+        DW1IRF): the radio stayed keyed after Stop, because this only ever
+        looked at the running modem's PTT. It now runs with no modem at all.
+        When the stuck line belongs to the radio the running modem now
+        holds, the release goes through the modem (force_release, under its
+        own lock) rather than through a second handle that could cut off
+        its next transmission."""
         e = self.engine
-        p = getattr(e, "ptt", None)
-        if getattr(p, "release_failed", False) is not True:
+        p = getattr(e, "ptt", None) if e is not None else None
+        stuck = getattr(self, "_stuck_ptts", None) or []
+        if getattr(p, "release_failed", False) is not True and not stuck:
             return
         now = time.time()
         if now - getattr(self, "_ptt_wd_last", 0.0) < self.PTT_WATCHDOG_EVERY_S:
             return
         self._ptt_wd_last = now
-        lock = getattr(e, "_tx_lock", None)
-        if lock is not None and lock.locked():
-            return                       # a transmission is in progress
-        if p.ensure_released():
-            self._log("PTT released (an earlier PTT release had failed -- see the error above).")
+        lock = getattr(e, "_tx_lock", None) if e is not None else None
+        busy = lock is not None and lock.locked()      # a transmission is in progress
+        failing = []
+        if getattr(p, "release_failed", False) is True and not busy:
+            if p.ensure_released():
+                self._log("PTT released (an earlier PTT release had failed -- see the error above).")
+            else:
+                failing.append("this modem's PTT")
+        try:
+            mine = p.device_id() if p is not None else None
+        except Exception:
+            mine = None
+        for item in list(stuck):
+            ctl, label = item
+            try:
+                theirs = ctl.device_id()
+            except Exception:
+                theirs = None
+            if theirs is not None and theirs == mine:
+                ok = not busy and p.force_release()
+                how = " through the running modem, which now holds that radio"
+            else:
+                ok = ctl.ensure_released()
+                how = ""
+            if ok:
+                stuck.remove(item)
+                self._log(f"PTT released{how} ({label}, whose release had failed).")
+            else:
+                failing.append(label)
+        if not failing:
             self._ptt_wd_warned = 0.0
         elif now - getattr(self, "_ptt_wd_warned", 0.0) >= self.PTT_WARN_EVERY_S:
             self._ptt_wd_warned = now
-            self._log("WARNING: PTT release is FAILING -- the radio may be stuck transmitting. "
-                      "Check the RA-Board USB cable (RF getting into it?). Retrying every second; "
-                      "if it doesn't clear, unplug/replug the RA-Board, then Settings > Devices > Restart SARA FM.")
+            self._log("WARNING: PTT release is FAILING (" + ", ".join(failing) + ") -- the radio "
+                      "may be stuck transmitting. Check the RA-Board USB cable (RF getting into "
+                      "it?). Retrying every second, with SARA FM started or stopped; if it doesn't "
+                      "clear, unplug/replug the RA-Board.")
+
+    def _adopt_stuck_ptt(self, ctl, label: str):
+        """v0.9.193: keep retrying the release of a PTT controller nobody
+        else holds any more (a stopped modem, a finished PTT test). GUI
+        thread only."""
+        if not getattr(ctl, "release_failed", False):
+            return
+        if not hasattr(self, "_stuck_ptts"):
+            self._stuck_ptts = []
+        self._stuck_ptts.append((ctl, label))
+        self._log(f"WARNING: {label}: the PTT release failed -- the radio may still be "
+                  f"transmitting. SARA FM keeps trying to release it, started or stopped.")
+
+    def _ptt_stuck_anywhere(self) -> bool:
+        e = getattr(self, "engine", None)
+        p = getattr(e, "ptt", None) if e is not None else None
+        return bool(getattr(p, "release_failed", False) is True or getattr(self, "_stuck_ptts", None))
 
     AUDIO_HEALTH_EVERY_S = 10.0
     # v0.9.53: was 0.5. Field (DX1BBC, Wyse 3040 + 4 VARA FM + BPQ32): 0.5-0.9 s
@@ -1730,13 +2575,23 @@ class App(tk.Tk):
             if drop:
                 diag.append(App._dropout_text(drop))
             hint = App._health_hint(busy, cpu_used, stall, span, dcpu)
-            if overruns and getattr(self, "engine", None) is not None and \
-                    getattr(self.engine, "rx_buffer_frames", audio_io.RX_BUFFER_FRAMES) < audio_io.RX_BUFFER_FRAMES_LARGE:
-                hint += (" TIP: tick Settings > SARA Setup > 'Slow PC mode' and close the window -- "
-                         "4x more slack for the sound card and a lighter window.")
-            elif overruns and not (getattr(self, "no_coded_var", None) is not None and self.no_coded_var.get()):
-                hint += (" Slow PC mode is already on: if this keeps happening while 'C' mode frames "
-                         "arrive, also tick 'No C modes' (Settings > SARA Setup > Link).")
+            got = getattr(getattr(self, "engine", None), "rx_buffer_frames", None)
+            if not isinstance(got, int):
+                got = None
+            # A stand-in "self" in a test has no _rx_buffer_frames, and this
+            # runs on a timer with nobody at the window: an exception here ends
+            # in a message box waiting for a click that never comes.
+            try:
+                asked = self._rx_buffer_frames()
+            except Exception:
+                asked = audio_io.RX_BUFFER_FRAMES
+            hint += App._buffer_hint(
+                overruns=overruns,
+                have_engine=getattr(self, "engine", None) is not None,
+                asked=asked,
+                got=got,
+                no_coded=bool(getattr(self, "no_coded_var", None) is not None
+                              and self.no_coded_var.get()))
             self._log("WARNING: this PC is not keeping up with the audio (" + ", ".join(parts)
                       + " in the last 10 s). Frames can be lost. [" + "; ".join(diag) + "] " + hint)
 
@@ -1974,6 +2829,50 @@ class App(tk.Tk):
                 and self.slow_pc_var.get() else audio_io.RX_BUFFER_FRAMES)
 
     @staticmethod
+    def _buffer_hint(overruns, have_engine, asked, got, no_coded) -> str:
+        """What to advise when sound-card input is being lost.
+
+        0.9.184, field (DW1IRF's Pi, 2026-12-02): the operator was told
+        "TIP: tick Slow PC mode" in every one of eight warnings -- while
+        slow_pc_buffer was already true in the settings file, the box was
+        ticked, and the station had just been restarted. The advice was
+        unfollowable, and the log had said why at startup:
+
+            Audio buffer: 2048 samples (43 ms). A longer one loses audio on a
+            USB sound interface here, so Slow PC mode does not enlarge it.
+
+        SARA FM asked PortAudio for 16384 frames and the CM108 gave 2048. The
+        old test was "did the engine end up with a large buffer?", which is
+        false both when the operator has not switched Slow PC mode on and when
+        they have and the interface refused it. Those need opposite advice: in
+        the first case there is slack to be had, in the second there is none
+        and saying so stops an operator chasing a setting that cannot help.
+
+        Judged by what was ASKED for, not by what the interface granted.
+        """
+        if not (overruns and have_engine):
+            return ""
+        if asked < audio_io.RX_BUFFER_FRAMES_LARGE:
+            return (" TIP: tick Settings > SARA Setup > 'Slow PC mode' and close the window -- "
+                    "4x more slack for the sound card and a lighter window.")
+        if got is not None and got < audio_io.RX_BUFFER_FRAMES_LARGE:
+            # Asked for and refused: do not point at the checkbox again.
+            out = (" Slow PC mode is on, but this sound interface would not take a larger "
+                   "buffer -- it gave " + str(got) + " samples (" + str(round(got / 48)) +
+                   " ms), which is all it will hand over, so there is no more slack to add "
+                   "here. The audio is arriving late from the interface itself: a different "
+                   "USB sound interface, or the interface straight into the machine rather "
+                   "than through a hub, is what would change it.")
+            if not no_coded:
+                out += (" If frames are actually being lost, 'No C modes' "
+                        "(Settings > SARA Setup > Link) asks others for the easier modes.")
+            return out
+        if not no_coded:
+            return (" Slow PC mode is already on: if this keeps happening while 'C' mode frames "
+                    "arrive, also tick 'No C modes' (Settings > SARA Setup > Link).")
+        return ""
+
+    @staticmethod
     def _health_hint(busy, cpu_used, stall, span, dcpu=None) -> str:
         """v0.9.43: the likely cause, from where the time went.
         v0.9.53: `dcpu` = the decoder thread's own CPU time. When the decoder
@@ -2012,9 +2911,57 @@ class App(tk.Tk):
                 "performance power plan.")
 
     def _test_ptt(self):
-        """Key PTT for 2 seconds, independent of Start/engine — lets you try
-        each GPIO pin against the radio's PTT LED without a full connect."""
+        v = getattr(self, "vara", None)
+        if v is not None and v.running:                         # v0.9.194
+            self._log("Not testing PTT: VerityRF has the radio in VARA mode. Stop, or switch the "
+                      "Modem to SARA (Settings > Devices), then test.")
+            return
+        """Key PTT for 2 seconds so the radio or its LED can be watched.
+
+        v0.9.189, field (DU2UXH, Windows, 0.9.183): "sinubukan ko lahat ung
+        option under PTT" -- every PTT option tried, none keyed, while the
+        same radio keyed fine under UZ7HO and VARA.
+
+        The cause was this button, not his setup. It used to open its OWN PTT
+        controller, "independent of Start/engine". But the engine opens the
+        PTT controller when it starts and holds it until it stops, and a COM
+        port on Windows is EXCLUSIVE -- so while SARA FM was running with RTS
+        or DTR, this test asked Windows for a port SARA FM itself already
+        held, and was refused. Every serial option failed the same way, which
+        is exactly what it looks like when nothing works at all.
+
+        On Linux a second open of the same tty usually succeeds, since
+        nothing sets TIOCEXCL, which is why a year of Raspberry Pi testing
+        never showed it.
+
+        So when the engine is running, the test now keys the engine's own
+        controller instead of competing with it.
+        """
         method = self.ptt_var.get()
+        eng = getattr(self, "engine", None)
+        eng_ptt = getattr(eng, "ptt", None) if eng is not None else None
+        if eng_ptt is not None and getattr(eng_ptt, "method", None) == method:
+            if self._session_busy():
+                self._log("Not testing PTT: a Winlink session is moving data.")
+                return
+            self._log(f"Testing PTT via {method} (the running modem's own) "
+                      f"for 2s -- watch the radio/LED...")
+
+            def worker_live():
+                try:
+                    eng_ptt.ptt_on()
+                    time.sleep(2.0)
+                finally:
+                    try:
+                        eng_ptt.ptt_off()
+                    except Exception as e:
+                        self._log(f"PTT release FAILED: {e}")
+                        return
+                    self._log("PTT test done (keyed and released).")
+
+            threading.Thread(target=worker_live, daemon=True).start()
+            return
+
         kwargs = {}
         if method == PTT_CM108:
             if not self._ra_boards:
@@ -2025,6 +2972,25 @@ class App(tk.Tk):
             sel = self.ra_board_combo.current()
             sel = sel if sel >= 0 else 0
             _, path, _ = self._ra_boards[sel]
+            # v0.9.193: the list above is from the last Detect. After an
+            # interface is swapped or Windows renumbers it, that path is gone,
+            # and the test would open nothing -- or, before follow_renumbered,
+            # fail to release. Follow the board if it can be told apart;
+            # otherwise re-detect and ask, rather than guess which radio.
+            try:
+                now = [p for _, p, _ in enumerate_ra_boards()]
+            except Exception:
+                now = []
+            moved = follow_renumbered(path, [p for _, p, _ in self._ra_boards], now)
+            if moved is None:
+                self._refresh_ra_boards()
+                self._log("Not testing PTT: the RA-Board chosen in Settings is no longer where it "
+                          "was on USB. Pick the RA-Board again (Settings > Devices) and test again.")
+                return
+            if moved != path:
+                self._ra_boards[sel] = (self._ra_boards[sel][0], moved, self._ra_boards[sel][2])
+                self._log(f"{self._ra_boards[sel][0]} came back on USB under a new name; testing it there.")
+                path = moved
             pin_label = self.gpio_pin_var.get()
             kwargs["ra_board_path"] = path
             kwargs["gpio_pin"] = int(pin_label.split("(")[1].rstrip(")"), 16)
@@ -2035,8 +3001,17 @@ class App(tk.Tk):
             if extra is None:
                 return
             kwargs.update(extra)
-            where = extra.get("port") or (f"GPIO {extra['pi_gpio_pin']}" if "pi_gpio_pin" in extra else "")
+            if "civ_address" in extra:
+                where = f"{extra['port']} CI-V addr {extra['civ_address']:02X}"
+            elif "hamlib_host" in extra:
+                where = f"rigctld at {extra['hamlib_host']}:{extra['hamlib_port']}"
+            else:
+                where = extra.get("port") or (f"GPIO {extra['pi_gpio_pin']}"
+                                              if "pi_gpio_pin" in extra else "")
             self._log(f"Testing PTT via {method}{' on ' + where if where else ''} for 2s...")
+
+        if getattr(self, "radio_lock_name", ""):                    # v0.9.216
+            kwargs.update(radio_lock=self.radio_lock_name, log=self._log_from_thread)
 
         def worker():
             ptt = PTTController(method=method, **kwargs)
@@ -2053,6 +3028,11 @@ class App(tk.Tk):
                     ptt.close()
                 except Exception:
                     pass
+                # v0.9.193: this controller used to be dropped here even when
+                # its release had failed -- the radio left keyed, with nothing
+                # retrying and nothing in the log to say so.
+                if ptt.release_failed:
+                    self.after(0, lambda: self._adopt_stuck_ptt(ptt, "the PTT test"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2127,6 +3107,14 @@ class App(tk.Tk):
             "gpio_pin": self.gpio_pin_var.get(),
             "serial_port": self.serial_port_var.get().strip() if hasattr(self, "serial_port_var") else "",
             "pi_gpio_pin": self.pi_gpio_var.get().strip() if hasattr(self, "pi_gpio_var") else "",
+            "civ_address": (self.civ_addr_var.get().strip()
+                            if hasattr(self, "civ_addr_var") else ""),
+            "civ_baud": (self.civ_baud_var.get().strip()
+                         if hasattr(self, "civ_baud_var") else ""),
+            "hamlib_host": (self.hamlib_host_var.get().strip()
+                            if hasattr(self, "hamlib_host_var") else ""),
+            "hamlib_port": (self.hamlib_port_var.get().strip()
+                            if hasattr(self, "hamlib_port_var") else ""),
             "tx_delay_ms": self.tx_delay_var.get().strip(),
             "rx_gain_db": self.rx_gain_db_var.get().strip(),
             "tx_level_pct": self.tx_level_var.get().strip(),
@@ -2137,19 +3125,41 @@ class App(tk.Tk):
             "targets": [list(t) for t in getattr(self, "targets", [])],
             "view": getattr(self, "_view", "full"),
             "gauge_title": self.gauge_title_var.get().strip() if hasattr(self, "gauge_title_var") else "",
+            "gauge_style": getattr(self, "_gauge_style", "flex"),                    # v0.9.202
+            "auto_once_done": bool(getattr(self, "_auto_once_done", False)),          # v0.9.203
             "digipeater": bool(self.digi_var.get()) if hasattr(self, "digi_var") else False,
             "digi_alias": self.digi_alias_var.get().strip() if hasattr(self, "digi_alias_var") else "",
+            "ping_also": self.ping_also_var.get().strip() if hasattr(self, "ping_also_var") else "",   # v0.9.218
+            "show_advanced": bool(self.advanced_var.get()) if hasattr(self, "advanced_var") else False,  # v0.9.221
             "gateway_direct": bool(self.gw_direct_var.get()) if hasattr(self, "gw_direct_var") else True,
             "update_check": bool(self.update_check_var.get()) if hasattr(self, "update_check_var") else True,
+            "auto_level": bool(self.auto_level_var.get()) if hasattr(self, "auto_level_var") else True,   # v0.9.239
+            "level_offsets": App._ll(self).to_dict() if App._ll(self) is not None else {},
+            "level_floors": App._ll(self).floors() if App._ll(self) is not None else {},      # v0.9.242
             "gateway": bool(self.gateway_var.get()) if hasattr(self, "gateway_var") else False,
             "chat_serve": bool(self.chat_serve_var.get()) if hasattr(self, "chat_serve_var") else False,
             "chat_port": self.chat_port_var.get().strip() if hasattr(self, "chat_port_var") else "",
             "chat_use_remote": bool(self.chat_use_remote_var.get()) if hasattr(self, "chat_use_remote_var") else False,
             "chat_remote_host": self.chat_remote_host_var.get().strip() if hasattr(self, "chat_remote_host_var") else "",
             "chat_remote_port": self.chat_remote_port_var.get().strip() if hasattr(self, "chat_remote_port_var") else "",
+            "modem_mode": App._modem_mode(self),                                       # v0.9.194
+            "verityrf_path": self.verityrf_path_var.get().strip() if hasattr(self, "verityrf_path_var") else "",
+            "vara_port": self.vara_port_var.get().strip() if hasattr(self, "vara_port_var") else "",   # v0.9.195
+            "vara_use_sara": bool(self.vara_use_sara_var.get()) if hasattr(self, "vara_use_sara_var") else True,
+            "vara_remote": bool(self.vara_remote_var.get()) if hasattr(self, "vara_remote_var") else False,
+            "vara_on_call": App._vara_on_call(self),                                  # v0.9.225
+            "vara_drive": self.vara_drive_var.get().strip() if hasattr(self, "vara_drive_var") else "",   # v0.9.208
+            "vara_drives": dict(getattr(self, "vara_drives", {}) or {}),     # v0.9.218: per station
+            # v0.9.216: volunteer station or PAREDN gateway (gateway_role)
+            "station_role": getattr(self, "station_role", None) or gateway_role.ROLE_VOLUNTEER,
+            "own_vrf_bw": getattr(self, "own_vrf_bw", "narrow"),                      # v0.9.243
+            "radio_lock": getattr(self, "radio_lock_name", "") or "",
+            "watch_verityrf": bool(getattr(self, "watch_verityrf", False)),
+            "radio_number": int(getattr(self, "radio_number", 1) or 1),             # v0.9.235
         }
 
     def _save_settings(self):
+        App._cache_vara_drive(self)          # v0.9.218: the VARA port's thread reads it
         path = self._settings_path()
         try:
             tmp = path + ".tmp"
@@ -2184,6 +3194,9 @@ class App(tk.Tk):
             with open(path) as fh:
                 st = json.load(fh)
         except FileNotFoundError:
+            if hasattr(self, "modem_mode_var"):
+                App._apply_radio(self, {})         # v0.9.235: the station's first or second radio
+                App._apply_role(self, {})          # v0.9.216: a first install's role
             return
         except (OSError, ValueError) as e:
             self._log(f"Settings file unreadable ({e}); using defaults.")
@@ -2193,7 +3206,12 @@ class App(tk.Tk):
                   ("tx_delay_ms", self.tx_delay_var), ("rx_gain_db", self.rx_gain_db_var),
                   ("tx_level_pct", self.tx_level_var), ("gpio_pin", self.gpio_pin_var)]
         simple += [(k, getattr(self, a)) for k, a in (("serial_port", "serial_port_var"),   # v0.9.81
-                                                      ("pi_gpio_pin", "pi_gpio_var")) if hasattr(self, a)]
+                                                      ("pi_gpio_pin", "pi_gpio_var"),
+                                                      ("civ_address", "civ_addr_var"),      # v0.9.190
+                                                      ("civ_baud", "civ_baud_var"),
+                                                      ("hamlib_host", "hamlib_host_var"),   # v0.9.189
+                                                      ("hamlib_port", "hamlib_port_var"))
+                   if hasattr(self, a)]
         for key, var in simple:
             if st.get(key) not in (None, ""):
                 var.set(str(st[key]))
@@ -2227,13 +3245,29 @@ class App(tk.Tk):
         self.mode_var.set("bpq")          # v0.9.36: an old "pingpong" setting is ignored
         if isinstance(st.get("gauge_title"), str) and hasattr(self, "gauge_title_var"):
             self.gauge_title_var.set(st["gauge_title"])
+        if st.get("gauge_style") in gauges.GAUGE_STYLES and st["gauge_style"] != getattr(self, "_gauge_style", None) \
+                and hasattr(self, "gauge_row"):                                    # v0.9.202
+            App._make_gauges(self, st["gauge_style"])
+            if hasattr(self, "gauge_style_var"):
+                self.gauge_style_var.set(st["gauge_style"])
         if hasattr(self, "digi_var"):
             self.digi_var.set(bool(st.get("digipeater", False)))
             self.digi_alias_var.set(str(st.get("digi_alias", "") or ""))
+        if hasattr(self, "ping_also_var"):                                      # v0.9.218
+            self.ping_also_var.set(str(st.get("ping_also", "") or ""))
+        if hasattr(self, "advanced_var"):                                       # v0.9.221
+            self.advanced_var.set(bool(st.get("show_advanced", False)))
+            App._apply_advanced(self)
         if hasattr(self, "gw_direct_var"):
             self.gw_direct_var.set(bool(st.get("gateway_direct", True)))
             if hasattr(self, "update_check_var"):
                 self.update_check_var.set(bool(st.get("update_check", True)))
+            if hasattr(self, "auto_level_var"):                                   # v0.9.239
+                self.auto_level_var.set(bool(st.get("auto_level", True)))
+            if App._ll(self) is not None:
+                self.level_loop.load(st.get("level_offsets") or {})
+                self.level_loop.load_floors(st.get("level_floors") or {})          # v0.9.242
+                App._apply_auto_level(self)
         if hasattr(self, "gateway_var"):
             self.gateway_var.set(bool(st.get("gateway", False)))
         if hasattr(self, "chat_serve_var"):
@@ -2244,9 +3278,27 @@ class App(tk.Tk):
             self.chat_use_remote_var.set(bool(st.get("chat_use_remote", False)))
             if self.chat_use_remote_var.get():
                 self.after(500, self._apply_remote_chat)
+        if hasattr(self, "modem_mode_var"):                                    # v0.9.194
+            if st.get("modem_mode") in vara_mode.MODES:
+                self.modem_mode_var.set(st["modem_mode"])
+            self.verityrf_path_var.set(str(st.get("verityrf_path", "") or ""))
+            if hasattr(self, "vara_port_var"):                                 # v0.9.195
+                self.vara_port_var.set(str(st.get("vara_port") or vara_mode.DEFAULT_VARA_PORT))
+                self.vara_use_sara_var.set(bool(st.get("vara_use_sara", True)))
+                self.vara_remote_var.set(bool(st.get("vara_remote", False)))
+                if "vara_on_call" in st and hasattr(self, "vara_on_call_var"):        # v0.9.225
+                    self.vara_on_call_var.set(bool(st["vara_on_call"]))
+                if hasattr(self, "vara_drive_var"):                            # v0.9.208
+                    self.vara_drive_var.set(str(st.get("vara_drive") or vara_mode.DEFAULT_VARA_DRIVE))
+                App._load_vara_drives(self, st.get("vara_drives"))            # v0.9.218
+            self.own_vrf_bw = "wide" if st.get("own_vrf_bw") == "wide" else "narrow"   # v0.9.243
+            App._apply_radio(self, st)                                            # v0.9.235
+            App._apply_role(self, st)                                             # v0.9.216
+            App._auto_once(self, st)                                              # v0.9.203
         self._select_device(self.in_dev_combo, self.in_dev_var, st.get("input_device", ""), "input")
         self._select_device(self.out_dev_combo, self.out_dev_var, st.get("output_device", ""), "output")
-        if st.get("ptt") in (PTT_VOX, PTT_CM108, PTT_RTS, PTT_DTR, PTT_PIGPIO):
+        if st.get("ptt") in (PTT_VOX, PTT_CM108, PTT_RTS, PTT_DTR, PTT_PIGPIO,
+                             PTT_CIV, PTT_HAMLIB):
             self.ptt_var.set(st["ptt"])
             self._on_ptt_method_change()          # runs RA-Board detection for CM108
             saved_board = st.get("ra_board", "")
@@ -2254,13 +3306,22 @@ class App(tk.Tk):
                 self.ra_board_var.set(saved_board)
         self._log(f"Settings restored from {path}")
 
+    def _running(self) -> bool:
+        """v0.9.194: a modem is on the air -- SARA FM's own, or VerityRF."""
+        v = getattr(self, "vara", None)
+        return (getattr(self, "engine", None) is not None or bool(v is not None and v.running)
+                or getattr(self, "door", None) is not None)
+
     def _toggle_connect(self):
-        if self.engine is None:
+        if not App._running(self):
             self._connect()
         else:
             self._disconnect()
 
     def _connect(self):
+        if vara_mode.is_vara(App._modem_mode(self)):
+            self._connect_vara()
+            return
         if not self.call_var.get().strip():
             messagebox.showwarning("Callsign needed", "Enter your callsign first.")
             return
@@ -2302,6 +3363,8 @@ class App(tk.Tk):
             if extra is None:
                 return
             ptt_kwargs.update(extra)
+        if getattr(self, "radio_lock_name", ""):                    # v0.9.216: a gateway's shared radio
+            ptt_kwargs.update(radio_lock=self.radio_lock_name, log=self._log_from_thread)
         tx_lead_ms = self._apply_tx_delay()
         try:
             t_start = time.time()
@@ -2375,20 +3438,1346 @@ class App(tk.Tk):
         self._log(f"Started. {ofdm.NUM_CARRIERS} subcarriers, "
                    f"{ofdm.GROSS_BPS if hasattr(ofdm, 'GROSS_BPS') else ''}"
                    f" version {ofdm.VERSION}")
+        if vara_mode.is_auto(App._modem_mode(self)):            # v0.9.199
+            App._door_open(self)
 
     def _disconnect(self):
+        d, self.door = getattr(self, "door", None), None        # v0.9.199: Auto's VARA port
+        self._vara_inner = None
+        self._auto_pending = False
+        if d is not None:
+            d.stop()
+        if getattr(self, "vara", None) is not None:
+            self._stop_vara()
         if self.autotune:
             self._log("Auto-Tune cancelled: audio stopped.")
             self.autotune = None
         if self.bridge:
             self._stop_bridge()
         if self.engine:
+            p = getattr(self.engine, "ptt", None)
             self.engine.stop()
             self.engine = None
+            if p is not None:                                   # v0.9.193
+                self._adopt_stuck_ptt(p, "the stopped modem's PTT")
         self.status_var.set("Stopped")
         self.connect_btn.configure(text="Start")
         self._update_mode_controls()
         self._log("Stopped.")
+
+    # ── VARA mode: VARA FM through the VerityRF engine (v0.9.194) ─────
+    VARA_RESTART_DELAY_MS = 5000
+
+    def _modem_mode(self) -> str:
+        v = getattr(self, "modem_mode_var", None)
+        try:
+            m = v.get() if v is not None else vara_mode.MODE_SARA
+        except Exception:
+            m = vara_mode.MODE_SARA
+        return m if m in vara_mode.MODES else vara_mode.MODE_SARA
+
+    def _verityrf_explicit(self) -> str:
+        v = getattr(self, "verityrf_path_var", None)
+        try:
+            return v.get().strip() if v is not None else ""
+        except Exception:
+            return ""
+
+    def _verityrf_exe(self):
+        return vara_mode.find_engine(self._verityrf_explicit(), app_dir())
+
+    def _vara_use_sara(self) -> bool:
+        v = getattr(self, "vara_use_sara_var", None)
+        try:
+            return bool(v.get()) if v is not None else True
+        except Exception:
+            return True
+
+    def _vara_remote(self) -> bool:
+        v = getattr(self, "vara_remote_var", None)
+        try:
+            return bool(v.get()) if v is not None else False
+        except Exception:
+            return False
+
+    def _vara_port(self) -> int:
+        v = getattr(self, "vara_port_var", None)
+        try:
+            return int(str(v.get()).strip())
+        except Exception:
+            return vara_mode.DEFAULT_VARA_PORT
+
+    def _vara_sara_settings(self) -> dict:
+        """v0.9.195: what VerityRF is told, from SARA FM's own settings."""
+        def g(name, default=""):
+            v = getattr(self, name, None)
+            try:
+                return v.get() if v is not None else default
+            except Exception:
+                return default
+        path = None
+        if str(g("ptt_var")).upper() == "CM108":
+            boards = getattr(self, "_ra_boards", None) or []
+            if boards:
+                try:
+                    sel = self.ra_board_combo.current()
+                except Exception:
+                    sel = 0
+                path = boards[sel if sel >= 0 else 0][1]
+        return {"input_device": App._dev_name(str(g("in_dev_var"))),
+                "output_device": App._dev_name(str(g("out_dev_var"))),
+                "ptt": g("ptt_var"), "ra_board_path": path, "gpio_label": g("gpio_pin_var"),
+                "serial_port": str(g("serial_port_var")).strip(),
+                "hamlib_host": str(g("hamlib_host_var")).strip(), "hamlib_port": str(g("hamlib_port_var")).strip(),
+                "vara_port": str(g("vara_port_var", vara_mode.DEFAULT_VARA_PORT)), "vara_remote": App._vara_remote(self),
+                "vara_drive": str(g("vara_drive_var", vara_mode.DEFAULT_VARA_DRIVE)),             # v0.9.208
+                "tx_delay_ms": str(g("tx_delay_var", "")),                                        # v0.9.214
+                "rx_gain_db": str(g("rx_gain_db_var", "")),                                       # v0.9.230
+                # v0.9.235: a second radio's VerityRF reports on its own status port (8420)
+                **({"status_port": gateway_role.status_port(App._vara_port(self))}
+                   if gateway_role.status_port(App._vara_port(self)) != vara_mode.DEFAULT_STATUS_PORT else {}),
+                **({"vara_port": str(getattr(self, "_vara_inner", None)), "vara_remote": False}
+                   if getattr(self, "_vara_inner", None) else {}),     # v0.9.199: behind Auto's door
+                # v0.9.197: VerityRF's logs next to SARA FM's, where a station report finds them
+                "log_dir": os.path.join(app_dir(), log_bundle.LOG_DIR_NAME, "verityrf"),
+                # v0.9.226: on Linux SARA FM keys the radio for VerityRF (ptt_server.py)
+                "ptt_via": App._ptt_via_addr(self) if App._vara_ptt_via_sara(self) else None}
+
+    def _vara_ptt_via_sara(self) -> bool:
+        """v0.9.226: SARA FM keys VerityRF's transmissions (Linux: the RA-Board is
+        SARA FM's through libusb, and Pi GPIO / CI-V have no VerityRF keying)."""
+        try:
+            method = str(self.ptt_var.get()).upper()
+        except Exception:
+            return False
+        return sys.platform.startswith("linux") and method not in ("VOX", "")
+
+    def _ptt_via_addr(self) -> str:
+        import ptt_server
+        return f"127.0.0.1:{App._vara_port(self) + ptt_server.PORT_OFFSET}"
+
+    def _start_ptt_server(self) -> bool:
+        """v0.9.226: SARA FM's own PTT, answering VerityRF's rigctld-style keying."""
+        import ptt_server
+        App._stop_ptt_server(self)
+        method = self.ptt_var.get()
+        kwargs = {}
+        if method == PTT_CM108:
+            if not self._ra_boards:
+                self._refresh_ra_boards()
+            if not self._ra_boards:
+                self._log("VARA mode: no RA-Board found for SARA FM to key VerityRF's transmissions.")
+                return False
+            sel = self.ra_board_combo.current()
+            kwargs["ra_board_path"] = self._ra_boards[sel if sel >= 0 else 0][1]
+            kwargs["gpio_pin"] = int(self.gpio_pin_var.get().split("(")[1].rstrip(")"), 16)
+        else:
+            extra = self._serial_ptt_kwargs(method)
+            if extra is None:
+                return False
+            kwargs.update(extra)
+        try:
+            ptt = PTTController(method=method, **kwargs)
+            ptt.open()      # v0.9.228 (DW3IRF): without it the CM108 was never opened, so "T 1" keyed nothing
+            port = int(App._ptt_via_addr(self).rsplit(":", 1)[1])
+            srv = ptt_server.PttServer(ptt, port, log=self._log_from_thread).start()
+        except Exception as e:
+            self._log(f"VARA mode: SARA FM could not take the PTT for VerityRF ({e}).")
+            return False
+        self._vara_ptt_srv = (srv, ptt)
+        self._log(f"VARA mode: SARA FM keys the radio for VerityRF ({method}, through {srv.address}).")
+        return True
+
+    def _stop_ptt_server(self):
+        srv = getattr(self, "_vara_ptt_srv", None)
+        self._vara_ptt_srv = None
+        if srv is None:
+            return
+        try:
+            srv[0].stop()
+        except Exception:
+            pass
+        try:
+            srv[1].close()
+        except Exception:
+            pass
+
+    def _vara_sara_args(self, exe, devices_text=None):
+        """(options, environment, problems) to start VerityRF with SARA FM's
+        sound card, PTT and VARA port."""
+        s = App._vara_sara_settings(self)
+        if devices_text is None:
+            devices_text = vara_mode.list_devices(exe)
+        boards = []
+        if str(s["ptt"]).upper() == "CM108":
+            try:
+                boards = ptt_mod.cm108_usb_ids()
+            except Exception:
+                boards = []
+            if s["ra_board_path"] is None and len(boards) == 1:
+                s["ra_board_path"] = boards[0][0]
+        return vara_mode.sara_args(s, devices_text, boards)
+
+    def _on_modem_mode_change(self):
+        """Switching modem is a restart: one stops, the other starts (via
+        _settings_closed, which also waits for a Winlink session to end)."""
+        self._save_settings()
+        mode = App._modem_mode(self)
+        if vara_mode.is_vara(mode):
+            self._log(f"Modem: {mode}. SARA FM's own modem, Chat, Terminal and Ping are off in this mode.")
+        elif vara_mode.is_auto(mode):
+            self._log(f"Modem: {mode}. SARA runs; a Winlink VARA FM session (or Pat, or BPQ32) connecting to "
+                      f"VARA port {App._vara_port(self)} switches to VerityRF until it leaves. Point both the "
+                      f"Packet and the VARA FM session's auto-launch at this SARA FM.")
+        else:
+            self._log("Modem: SARA.")
+
+    def _vara_error(self, title, text):
+        """In Auto nobody may be at the window: a box would wait for a click
+        while the Winlink session waits for its modem."""
+        if getattr(self, "_vara_inner", None):
+            self._log(f"Auto: {title}. " + " ".join(str(text).split()))
+        else:
+            messagebox.showerror(title, text)
+
+    def _connect_vara(self):
+        exe = self._verityrf_exe()
+        auto = bool(getattr(self, "_vara_inner", None))
+        if exe is None:
+            where = "\n".join(vara_mode.candidates(self._verityrf_explicit(), app_dir())[:6])
+            App._vara_error(
+                self, "VerityRF not found",
+                "VARA mode runs VerityRF's engine (verityrf), which is not part of SARA FM.\n\n"
+                "Download 'the modem without the app' from verityrf.com and put it in a folder called "
+                "'verityrf' next to SARA FM, or set its location in Settings > Devices > Modem.\n\n"
+                "Looked in:\n" + where)
+            return False
+        extra, env = [], {}
+        if App._vara_use_sara(self):
+            extra, env, problems = App._vara_sara_args(self, exe)
+            if problems:
+                App._vara_error(
+                    self, "VARA mode: SARA FM's settings can't be handed to VerityRF",
+                    "\n\n".join(problems)
+                    + "\n\nNothing was started. (Or untick \"Use SARA FM's sound card and PTT\" in "
+                      "Settings > Devices > Modem, and VerityRF uses its own settings.)")
+                return False
+        elif auto:                             # its own settings, but on the inner port, KISS off
+            extra = ["--port", str(self._vara_inner), "--bind", "127.0.0.1", "--kiss", "0"]
+        if self.engine is not None:            # never two modems on one radio
+            self._disconnect()
+        if "rigctld" in extra and App._vara_use_sara(self) and App._vara_ptt_via_sara(self):
+            if not App._start_ptt_server(self):     # v0.9.226: after SARA FM's modem let the PTT go
+                return False
+        mode = App._modem_mode(self)
+        v = vara_mode.VerityEngine(exe, mode, extra_args=extra, env=env)
+        self._vara_rate = vara_mode.LineRate()
+        if getattr(self, "_vara_restarts", None) is None:
+            self._vara_restarts = vara_mode.Restarts()
+        try:
+            v.start()
+        except Exception as e:
+            App._stop_ptt_server(self)
+            App._vara_error(self, "Could not start VerityRF", f"{exe}\n\n{e}")
+            return False
+        if getattr(v, "job_problem", None):
+            self._log(f"NOTE: VerityRF is not tied to SARA FM ({v.job_problem}); if SARA FM is ended from "
+                      f"Task Manager, VerityRF may keep running until SARA FM starts again.")
+        self.vara = v
+        self._vara_status_shown = None
+        self._vara_live_note = None
+        try:                                    # v0.9.198: live S/N, speed, level and lamps
+            v.watch_status(gateway_role.status_port(App._vara_port(self)))    # v0.9.235: this radio's
+        except Exception as e:
+            self._log(f"VARA mode: VerityRF's live readings unavailable ({e}).")
+        self.status_var.set(f"Running — {mode}")
+        self.connect_btn.configure(text="Stop")
+        self._update_mode_controls()
+        self._run_sig = self._engine_sig()
+        self._run_started_s = time.monotonic()
+        where = (f"to {'this PC' if not App._vara_remote(self) else 'this PC or the network'} on VARA port "
+                 f"{App._vara_port(self)} (data {App._vara_port(self) + 1})" if extra
+                 else "to VerityRF's VARA port, as set in VerityRF's own settings")
+        if not auto:
+            self._log(f"VARA mode: VerityRF started: {vara_mode.command_text(v.cmd)}"
+                  + (f"  [{', '.join(f'{k}={x}' for k, x in env.items())}]" if env else ""))
+        if auto:
+            self._log(f"Auto: VerityRF started behind VARA port {App._vara_port(self)}: "
+                      f"{vara_mode.command_text(v.cmd)}")
+            return True
+        self._log(f"VARA mode: Winlink Express, Pat or BPQ32 connect {where}. SARA FM's own modem, Chat, "
+                  f"Terminal and Ping are off until the Modem is switched back to SARA.")
+        return True
+
+    # ── Auto: the modem follows the Winlink session (v0.9.199) ───────
+    DOOR_RETRY_S = 5.0
+    VARA_GRACE_MS = 3000       # a program reconnecting at once keeps VerityRF
+
+    # ── v0.9.218: each station's own VARA drive level (saved by VARA Tune) ──
+    def _load_vara_drives(self, saved):
+        out = {}
+        for k, v in (saved or {}).items() if isinstance(saved, dict) else ():
+            try:
+                d = int(v.get("drive") if isinstance(v, dict) else v)
+            except (TypeError, ValueError):
+                continue
+            if -30 <= d <= 0:
+                out[str(k).strip().upper()] = {"drive": d, "saved": (v.get("saved", "") if isinstance(v, dict) else "")}
+        self.vara_drives = out
+        App._cache_vara_drive(self)
+
+    def _save_vara_drive(self, call, drive):
+        call = str(call or "").strip().upper()
+        if not call or call == "*":
+            return
+        d = getattr(self, "vara_drives", None)
+        if d is None:
+            d = self.vara_drives = {}
+        d[call] = {"drive": int(drive), "saved": time.strftime("%Y-%m-%d")}
+        self._log(f"VARA drive level saved for {call}: {int(drive)} dB -- VARA Ping and VARA FM sessions to "
+                  f"{call} use it; other stations keep the general one (Settings > Devices > Modem).")
+        App._cache_vara_drive(self)
+        try:
+            self._save_settings()
+        except Exception:
+            pass
+
+    def _vara_drive_for(self, call):
+        """(drive dB, date saved) for this station: its callsign, else the one saved
+        station with the same base callsign. None: the general level."""
+        d = getattr(self, "vara_drives", None) or {}
+        c = str(call or "").strip().upper()
+        if c in d:
+            return d[c]["drive"], d[c].get("saved", "")
+        base = c.split("-")[0]
+        same = [k for k in d if k.split("-")[0] == base]
+        if base and len(same) == 1:
+            return d[same[0]]["drive"], d[same[0]].get("saved", "")
+        return None
+
+    def _cache_vara_drive(self):
+        """The general drive as a plain number, for the VARA port's thread."""
+        try:
+            self._vara_drive_general = int(float(self.vara_drive_var.get()))
+        except (AttributeError, TypeError, ValueError):
+            self._vara_drive_general = None
+
+    def _vara_drive_connect(self, target):
+        """Door thread, a program's CONNECT: this station's drive, else -- when
+        some station has its own -- the general one, so the last station's
+        level never carries over. None: leave VerityRF as it is."""
+        own = App._vara_drive_for(self, target)
+        if own is not None:
+            return own[0]
+        if getattr(self, "vara_drives", None):
+            return getattr(self, "_vara_drive_general", None)
+        return None
+
+    def _vara_on_call(self) -> bool:
+        """v0.9.225: VerityRF only for a CONNECT (a program that stays on the VARA
+        port: LinBPQ on the Pi). Default on Linux, off on Windows."""
+        v = getattr(self, "vara_on_call_var", None)
+        if v is not None:
+            return bool(v.get())
+        return sys.platform.startswith("linux")
+
+    def _oncall_back(self):
+        """v0.9.225: on call, the link has been down a while: VerityRF stops and
+        SARA FM's modem comes back; the program stays on the VARA port."""
+        if getattr(self, "_vping", None) is not None:
+            return
+        if getattr(self, "vara", None) is not None:
+            self._stop_vara()
+            self._log("Auto: the VARA call is over; back to SARA (the VARA program stays connected).")
+        self._vara_inner = None
+        if getattr(self, "door", None) is not None and self.engine is None:
+            self._connect()
+
+    def _door_open(self):
+        """Listen on the VARA port next to SARA FM's KISS port."""
+        if getattr(self, "door", None) is not None:
+            return True
+        self._door_tried = time.monotonic()
+        port = App._vara_port(self)
+        bind = "0.0.0.0" if App._vara_remote(self) else "127.0.0.1"
+        early = App._take_early_door(self)
+        try:
+            if (early is not None and early.port == port and early.bind == bind
+                    and early.on_call == App._vara_on_call(self)):
+                d = early                                       # v0.9.204: opened at start
+            else:
+                if early is not None:
+                    early.stop()
+                d = vara_door.VaraDoor(port, bind=bind)
+                d.on_call = App._vara_on_call(self)              # v0.9.225
+                d.start()
+        except OSError as e:
+            if App._is_always_on(self):
+                note = (f"Always on: VARA port {port} is SARA FM's own VerityRF's -- Winlink Express's VARA FM "
+                        f"session connects to it there.")
+            elif App._is_paredn_gateway(self) if hasattr(App, "_is_paredn_gateway") else False:
+                # v0.9.238 (DV1UK-10): on a gateway the VARA port is BPQ32's VerityRF's, as it should be
+                note = (f"Gateway: VARA port {port} is BPQ32's VerityRF's, as it should be on a gateway -- "
+                        f"VARA FM callers reach BPQ32 there; SARA FM's own VARA port stays off.")
+            else:
+                note = (f"Auto: VARA port {port} is taken ({e}) -- by an old VerityRF, VARA FM, or a second "
+                        f"SARA FM? VARA sessions can't reach SARA FM until it is free; trying every "
+                        f"{self.DOOR_RETRY_S:.0f} s.")
+            if note != getattr(self, "_door_note", None):
+                self._door_note = note
+                self._log(note)
+            return False
+        self.door = d
+        d.before_connect = lambda tgt: App._vara_drive_connect(self, tgt)      # v0.9.218
+        self._door_note = None
+        self._log(f"Auto: SARA on KISS port {self.kiss_port_var.get()}; a VARA program (Winlink Express VARA "
+                  f"FM session, Pat, BPQ32) connecting to VARA port {port} switches to VerityRF until it "
+                  f"leaves.")
+        return True
+
+    def _take_early_door(self):
+        """v0.9.204: the VARA port opened before the window (EARLY_DOOR) --
+        handed over once; None if there is none."""
+        g = globals()
+        d, g["EARLY_DOOR"] = g.get("EARLY_DOOR"), None
+        return d
+
+    def _poll_door(self):
+        mode = App._modem_mode(self)
+        d = getattr(self, "door", None)
+        if d is None:
+            if (vara_mode.is_auto(mode) and self.engine is not None
+                    and time.monotonic() - getattr(self, "_door_tried", 0) >= self.DOOR_RETRY_S):
+                App._door_open(self)
+            return
+        while True:
+            try:
+                ev = d.events.get_nowait()
+            except queue.Empty:
+                break
+            kind = ev[0]
+            if kind == "client":
+                App._auto_to_vara(self, ev[1])
+            elif kind == "call":                                  # v0.9.225: on call
+                App._auto_to_vara(self, f"a call to {ev[1]}", on_call=True)
+            elif kind == "idle":
+                App._oncall_back(self)
+            elif kind == "failed" and getattr(d, "on_call", False):
+                self._log(f"Auto: {ev[1]}.")
+            elif kind in ("gone", "failed"):
+                if kind == "failed":
+                    self._log(f"Auto: {ev[1]}.")
+                if getattr(self, "vara", None) is not None and not getattr(self, "_vara_leaving", False):
+                    self._vara_leaving = True
+                    self._log("Auto: the VARA program left; back to SARA in "
+                              f"{self.VARA_GRACE_MS // 1000} s unless it comes back.")
+                    self.after(self.VARA_GRACE_MS, lambda: App._auto_back_to_sara(self))
+            elif kind == "note":
+                self._log("Auto: " + ev[1])
+
+    def _auto_to_vara(self, peer, on_call: bool = False):
+        d = getattr(self, "door", None)
+        if d is None:
+            return
+        if getattr(self, "vara", None) is not None:         # still up (the grace period): keep it
+            self._vara_leaving = False
+            self._log(f"Auto: the VARA program is back ({peer}); VerityRF carries on.")
+            return
+        if on_call and getattr(self, "_kiss_connected", False) and not self._session_busy():
+            # v0.9.225 (the Pi): LinBPQ is on both ports; its KISS side is idle, so it steps aside
+            self._log("Auto: the program on SARA FM's KISS port is idle -- it is disconnected for the VARA "
+                      "call and connects again after.")
+        elif getattr(self, "_kiss_connected", False):
+            if on_call:
+                self._log(f"Auto: {peer} refused -- a Packet session is moving data on SARA FM's KISS port.")
+                d.refuse_call()
+                return
+            self._log(f"Auto: a VARA program connected ({peer}) while a program is on SARA FM's KISS port "
+                      f"-- one modem per radio, so it was turned away. Close the Packet session (or "
+                      f"BPQ32's KISS port) first.")
+            d.drop(quiet=True)
+            return
+        self._log(f"Auto: {peer} on the VARA port: SARA FM's modem stops, VerityRF starts."
+                  if on_call else
+                  f"Auto: a VARA program connected ({peer}): SARA FM's modem stops, VerityRF starts.")
+        if self.autotune:
+            self.autotune = None
+        if self.bridge:
+            self._stop_bridge()
+        if self.engine:
+            ptt = getattr(self.engine, "ptt", None)
+            self.engine.stop()
+            self.engine = None
+            if ptt is not None:
+                self._adopt_stuck_ptt(ptt, "SARA FM's PTT")
+        self._vara_inner = vara_door.inner_port(App._vara_port(self))
+        self._vara_leaving = False
+        if not App._connect_vara(self):
+            self._vara_inner = None
+            if on_call:
+                d.refuse_call()
+            else:
+                d.drop(quiet=True)
+            self._log("Auto: VerityRF could not start; back to SARA.")
+            self._connect()
+            return
+        d.set_target(self._vara_inner)
+
+    def _auto_back_to_sara(self):
+        if not getattr(self, "_vara_leaving", False):         # it came back meanwhile
+            return
+        if getattr(self, "_vping", None) is not None:          # a VARA Ping still needs VerityRF
+            self._vara_leaving = False
+            return
+        self._vara_leaving = False
+        d = getattr(self, "door", None)
+        if d is not None:
+            if d.active:                                       # a program on the door again
+                return
+            d.clear_target()
+            d.drop(quiet=True)
+        if getattr(self, "vara", None) is not None:
+            self._stop_vara()
+        self._vara_inner = None
+        if d is None:                                          # Stop pressed meanwhile
+            return
+        self._side_ping = None                                  # v0.9.219: its modem simply stays
+        if self.engine:
+            self._log("Auto: back to SARA (its modem is already running).")
+            return
+        self._log("Auto: back to SARA.")
+        self._connect()
+
+    # ── VARA Ping (v0.9.203) ─────────────────────────────────────────
+    VPING_POLL_MS = 250
+
+    def _vara_tune(self):
+        """v0.9.212: Ping window > VARA Auto-Tune (vara_ping.VaraTune)."""
+        App._vara_ping(self, tune=True)
+
+    def _vara_ping(self, tune: bool = False):
+        """Ping window > VARA Ping: connect to the station on VARA FM through
+        VerityRF, read S/N and level, disconnect (vara_ping). Same radio and
+        sound card -- SARA FM's own modem steps aside for it, as for a
+        Winlink VARA session, and comes back after."""
+        target = self.target_var.get().strip().upper()
+        call = self.call_var.get().strip().upper()
+        if not target or not call:
+            self._log("VARA Ping: pick the station to ping (and set your callsign in SARA Setup).")
+            return
+        if getattr(self, "_vping", None) is not None:
+            self._log("VARA Ping: one is already running.")
+            return
+        mode = App._modem_mode(self)
+        d = getattr(self, "door", None)
+        temp = False
+        link = None
+        if getattr(self, "vara", None) is not None:
+            live = getattr(self.vara, "live", None)
+            st = live.fresh() if live is not None else None
+            if d is not None and d.active:
+                # v0.9.205 (K6IRF): through the Winlink session's own connection, while it is idle
+                if st and st.get("state") == "linked":
+                    self._log("VARA Ping: the Winlink session is connected over the air -- ping when it "
+                              "is done.")
+                    return
+                link = vara_ping.DoorLink(d)
+                port = 0
+            if vara_mode.is_vara(mode) and st and st.get("cmd_client"):
+                self._log("VARA Ping: a program (Winlink Express, BPQ32) is connected to VerityRF -- "
+                          "ping when it is done.")
+                return
+            port = getattr(self, "_vara_inner", None) or App._vara_port(self)
+        elif App._is_paredn_gateway(self):
+            # v0.9.217 (K6IRF): on a gateway BPQ32 is always on the KISS port -- a VerityRF of
+            # SARA FM's own, beside SARA FM's modem, taking turns through the radio lock
+            port = App._gw_ping_start(self, target)
+            if port is None:
+                return
+            temp = "gateway"
+        else:
+            if getattr(self, "_kiss_connected", False):
+                # v0.9.224 (the Pi): LinBPQ stays on the KISS port all the time, so only a session
+                # moving data refuses; an idle KISS program is dropped for the ping and reconnects
+                if self._session_busy():
+                    self._log("VARA Ping: a Packet session is moving data on SARA FM's KISS port -- "
+                              "ping when it is done.")
+                    return
+                self._log("VARA Ping: the program on SARA FM's KISS port (LinBPQ, BPQ32) is idle -- "
+                          "it is disconnected for the ping and connects again after.")
+            self._log(f"VARA Ping: SARA FM's modem steps aside; VerityRF starts for the ping to {target}.")
+            if self.autotune:
+                self.autotune = None
+            if self.bridge:
+                self._stop_bridge()
+            if self.engine:
+                ptt = getattr(self.engine, "ptt", None)
+                self.engine.stop()
+                self.engine = None
+                if ptt is not None:
+                    self._adopt_stuck_ptt(ptt, "SARA FM's PTT")
+            self._vara_inner = vara_door.inner_port(App._vara_port(self))
+            if not App._connect_vara(self):
+                self._vara_inner = None
+                self._log("VARA Ping: VerityRF could not start; back to SARA.")
+                self._connect()
+                return
+            if d is not None:
+                d.set_target(self._vara_inner)      # a Winlink session arriving meanwhile is served too
+            port, temp = self._vara_inner, True
+        if tune:
+            tunes = getattr(self, "_vtune_stats", None)
+            if tunes is None:
+                tunes = self._vtune_stats = {}
+            vp = vara_ping.VaraTune(port if link is None else 0, call, target, link=link,
+                                    prior=tunes.get(target))            # v0.9.213: adds up per station
+        else:
+            own = App._vara_drive_for(self, target)                     # v0.9.218
+            vp = vara_ping.VaraPing(port if link is None else 0, call, target, link=link,
+                                    drive=own[0] if own and link is None else None)
+            if own and link is None:
+                self._log(f"VARA Ping: {target}'s own VARA drive level {own[0]} dB (VARA Tune {own[1]}).")
+        if link is not None:
+            self._log("VARA Ping: through the open Winlink VARA session (it waits until the ping is done).")
+        box = {}
+        th = threading.Thread(target=lambda: box.setdefault("r", vp.run()), name="vara-ping", daemon=True)
+        self._vping = (vp, th, box, temp)
+        if tune:
+            runs = len(next(iter(vp.stats.by_drive.values()), []))
+            self._log(f"VARA Tune with {target}: {len(vp.coarse) * vp.per_level} pings, at drive levels "
+                      f"{', '.join(str(d) for d in vp.coarse)} dB -- {target} reports how it hears each one"
+                      + (f"; added to {runs} earlier run(s) with {target}" if runs else "") + ".")
+        else:
+            bw = vara_mode.bandwidth(mode)
+            if temp == "gateway" and App._is_always_on(self):
+                bw = getattr(self, "own_vrf_bw", "narrow")
+            elif temp == "gateway":                    # v0.9.238: a gateway's ping uses BPQ32's VerityRF's bandwidth
+                try:
+                    import verityrf_setup
+                    bw = gateway_role.gateway_bandwidth(verityrf_setup.config_path(
+                        radio=getattr(self, "radio_number", 1)))
+                except Exception:
+                    pass
+            self._log(f"VARA Ping: calling {target} on VARA FM ({bw})...")
+        try:
+            self.status_var.set(f"VARA Ping: calling {target}...")
+        except Exception:
+            pass
+        th.start()
+        w = self._ping_window(open_it=False) if hasattr(self, "_ping_window") else None
+        if w is not None and hasattr(w, "set_vara_pinging"):                   # v0.9.206
+            w.set_vara_pinging(call, target)
+        self.after(self.VPING_POLL_MS, lambda: App._vara_ping_check(self))
+
+    def _vara_ping_check(self):
+        vp, th, box, temp = self._vping
+        tune = isinstance(vp, vara_ping.VaraTune)
+        if th.is_alive():
+            if tune and vp.progress:
+                w = self._ping_window(open_it=False) if hasattr(self, "_ping_window") else None
+                if w is not None:
+                    try:
+                        w.status_var.set(f"VARA Auto-Tune: {vp.progress}...")
+                    except Exception:
+                        pass
+            self.after(self.VPING_POLL_MS, lambda: App._vara_ping_check(self))
+            return
+        self._vping = None
+        if tune:
+            App._vara_tune_done(self, vp, box.get("r") or {"ok": False, "error": "no result"}, temp)
+            return
+        r = box.get("r") or {"ok": False, "target": vp.target, "error": "no result"}
+        # v0.9.211: the drive level VerityRF actually used, read back from it (its status
+        # port's "drive"), and the pings averaged per drive level
+        v0 = getattr(self, "vara", None)
+        lv0 = getattr(v0, "live", None) if v0 is not None else None
+        drive = (getattr(lv0, "latest", None) or {}).get("drive") if lv0 is not None else None
+        if drive is None and getattr(vp, "drive", None) is not None:      # v0.9.218
+            drive = vp.drive
+        if drive is None and App._vara_use_sara(self) and hasattr(self, "vara_drive_var"):
+            try:
+                drive = int(float(self.vara_drive_var.get()))
+            except (TypeError, ValueError):
+                drive = None
+        if r.get("fallback"):                                   # v0.9.212
+            self._log("VARA Ping: this VerityRF has no VARA FM ping (it is not PAREDN's build), so it was a short "
+                      "link test instead -- the far station's figures can't be shown. Put PAREDN's verityrf.exe "
+                      "in SARA FM's 'verityrf' folder.")
+        self._log(vara_ping.result_text(r) + (f"  [VerityRF drive level {drive} dB]" if drive is not None else ""))
+        if not r.get("ok") and "did not answer" in str(r.get("error") or ""):
+            self._log(App._vara_no_answer_hint(self, vp.target))                    # v0.9.238
+        stats = getattr(self, "_vping_stats", None)
+        if stats is None:
+            stats = self._vping_stats = vara_ping.DriveStats()
+        if stats.add(drive, r):
+            for ln in stats.summary():
+                self._log("VARA Ping " + ln)
+        w = self._ping_window(open_it=False) if hasattr(self, "_ping_window") else None
+        if w is not None and hasattr(w, "set_vara_result"):                    # v0.9.206: in the window
+            v = getattr(self, "vara", None)
+            live = getattr(v, "live", None) if v is not None else None
+            st = getattr(live, "latest", None) if live is not None else None
+            try:
+                w.set_vara_result(r, None)     # VerityRF gives no level for that one answer
+            except Exception:
+                pass
+        try:
+            self.status_var.set(vara_ping.result_text(r))
+        except Exception:
+            pass
+        try:
+            self._vara_last_result = vara_ping.result_text(r)       # v0.9.224: the phone shows it
+        except Exception:
+            pass
+        App._vara_ping_picture(self, r)                             # v0.9.231
+        if temp == "gateway":                      # v0.9.217
+            App._gw_ping_stop(self, "VARA Ping")
+            return
+        if not temp:
+            return
+        d = getattr(self, "door", None)
+        if d is not None and d.active:                # a Winlink VARA session came in: it keeps VerityRF
+            return
+        if d is not None:
+            d.clear_target()
+        if getattr(self, "vara", None) is not None:
+            self._stop_vara(quiet=True)
+        self._vara_inner = None
+        self._log("VARA Ping: done; back to SARA.")
+        self._connect()
+
+    def _vara_tune_done(self, vp, r, temp):
+        self._log(vara_ping.tune_text(r))
+        for ln in r.get("summary") or []:
+            self._log("VARA Auto-Tune " + ln)
+        w = self._ping_window(open_it=False) if hasattr(self, "_ping_window") else None
+        if r.get("ok") or vp.stats.by_drive:
+            tunes = getattr(self, "_vtune_stats", None)
+            if tunes is None:
+                tunes = self._vtune_stats = {}
+            tunes[vp.target] = vp.stats                     # v0.9.213: the next run adds to these
+        if r.get("ok"):
+            if hasattr(self, "vara_drive_var"):
+                self.vara_drive_var.set(str(r["best"]))
+                try:
+                    self._run_sig = self._engine_sig()          # no restart for this: it is already in use
+                except Exception:
+                    pass
+                try:
+                    self._save_settings()
+                except Exception:
+                    pass
+        if w is not None:
+            try:
+                if r.get("last"):
+                    w.set_vara_result(r["last"])
+                w.status_var.set(vara_ping.tune_text(r))
+                if r.get("ok"):
+                    w.set_advice(r.get("summary") or [])
+            except Exception:
+                pass
+        try:
+            self._vara_last_result = vara_ping.tune_text(r)         # v0.9.224: the phone shows it
+        except Exception:
+            pass
+        try:
+            App._vara_tune_picture(self, vp, r)                     # v0.9.232: the phone's ping picture
+        except Exception:
+            pass
+        if r.get("best") is not None and r.get("target"):               # v0.9.218: this station's own
+            App._save_vara_drive(self, r["target"], r["best"])
+        if temp == "gateway" and App._is_always_on(self):          # v0.9.243
+            if r.get("best") is not None and hasattr(self, "vara_drive_var"):
+                self.vara_drive_var.set(str(r["best"]))
+                App._cache_vara_drive(self)
+                k = getattr(self, "_own_vrf", None)
+                if k is not None:
+                    k.restart_wanted = True
+                self._log(f"VARA Tune: VARA drive level set to {r['best']} dB for this station's VerityRF (it "
+                          f"restarts with it when the radio is idle). Winlink Express's VARA FM sessions use this "
+                          f"one level for every station.")
+                try:
+                    self._save_settings()
+                except Exception:
+                    pass
+            App._gw_ping_stop(self, "VARA Auto-Tune")
+            return
+        if temp == "gateway":                      # v0.9.217: BPQ32's VerityRF has its own drive
+            if r.get("best") is not None:
+                self._log(f"VARA Tune (gateway): for BPQ32's VerityRF, set VARA drive level {r['best']} dB in "
+                          f"Set up VARA FM (it writes fm_drive = {r['best']} in "
+                          f"{__import__('verityrf_setup').config_path(radio=getattr(self, 'radio_number', 1))}), "
+                          f"then restart BPQ32.")
+            App._gw_ping_stop(self, "VARA Auto-Tune")
+            return
+        if not temp:
+            return
+        d = getattr(self, "door", None)
+        if d is not None and d.active:
+            return
+        if d is not None:
+            d.clear_target()
+        if getattr(self, "vara", None) is not None:
+            self._stop_vara(quiet=True)
+        self._vara_inner = None
+        self._log("VARA Auto-Tune: done; back to SARA.")
+        self._connect()
+
+    # ── v0.9.217: VARA Ping on a gateway ─────────────────────────────
+    def _is_paredn_gateway(self) -> bool:
+        """A VerityRF runs beside SARA FM's modem on this radio (v0.9.243: a gateway's,
+        or an always-on station's own) -- VARA Ping uses one more, taking turns."""
+        return (gateway_role.shares_radio(getattr(self, "station_role", None))
+                and bool(getattr(self, "radio_lock_name", "")))
+
+    def _gw_ping_start(self, target):
+        """Start a VerityRF for one VARA Ping / Tune beside SARA FM's modem and
+        BPQ32's VerityRF: same radio and sound card, the radio lock, its own
+        port, no status port (8320 is BPQ32's). -> its port, or None (said why)."""
+        who = gateway_role.vrf_name(getattr(self, "station_role", None))
+        why = gateway_role.ping_busy(
+            sara_keyed=bool(getattr(self.engine, "_ptt_keyed", False)) if self.engine is not None else False,
+            verityrf_status=(self._gw_watch.live.fresh() if getattr(self, "_gw_watch", None) else None), who=who)
+        if why:
+            self._log(f"VARA Ping: the radio is busy ({why}) -- try again in a moment.")
+            return None
+        exe = self._verityrf_exe()
+        if exe is None:
+            self._log("VARA Ping: VerityRF's engine not found (Settings > Devices > Modem).")
+            return None
+        ok_lock = getattr(self, "_gw_lock_ok", {})
+        if exe not in ok_lock:
+            import verityrf_setup
+            ok_lock[exe] = verityrf_setup.knows_radio_lock(verityrf_setup.print_config(exe))
+            self._gw_lock_ok = ok_lock
+        if not ok_lock[exe]:
+            self._log(f"VARA Ping: {exe} has no radio lock (PAREDN's 0.1.28-paredn.2 or later has it), so on a "
+                      f"gateway it could transmit over SARA FM or BPQ32's VerityRF. Not started.")
+            return None
+        extra, env, problems = App._vara_sara_args(self, exe)
+        if problems:
+            self._log("VARA Ping: SARA FM's settings can't be handed to VerityRF: " + " ".join(problems))
+            return None
+        port = vara_door.inner_port(App._vara_port(self))
+        extra = gateway_role.ping_args(extra, port)
+        env = dict(env, VERITYRF_PTT_RADIO_LOCK=self.radio_lock_name)
+        import verityrf_setup
+        bw = (getattr(self, "own_vrf_bw", "narrow") if App._is_always_on(self)        # v0.9.243
+              else gateway_role.gateway_bandwidth(verityrf_setup.config_path(radio=getattr(self, "radio_number", 1))))
+        mode = vara_mode.MODE_VARA_NARROW if bw == "narrow" else vara_mode.MODE_VARA_WIDE
+        v = vara_mode.VerityEngine(exe, mode, extra_args=extra, env=env)
+        try:
+            v.start()
+        except Exception as e:
+            self._log(f"VARA Ping: VerityRF could not start: {e}")
+            return None
+        self._gw_ping_engine = v
+        self._log(f"VARA Ping: a second VerityRF on port {port}, VARA FM {bw}, beside SARA FM and {who} -- the "
+                  f"three take turns keying the radio ({self.radio_lock_name}).")
+        return port
+
+    def _gw_ping_stop(self, what):
+        v, self._gw_ping_engine = getattr(self, "_gw_ping_engine", None), None
+        if v is None:
+            return
+        try:
+            self._drain_vara(v)
+        except Exception:
+            pass
+        try:
+            v.stop()
+        except Exception:
+            pass
+        self._log(f"{what}: done; SARA FM's own VerityRF for it stopped.")
+
+    # ── v0.9.219: a SARA FM ping while Auto has VerityRF up (a Winlink VARA FM session) ──
+    def _side_ping_start(self) -> bool:
+        """Start SARA FM's modem beside VerityRF for one ping, if VerityRF is
+        idle: opening the RA-Board releases PTT, which would cut a VARA
+        transmission. False (said why) when it can't."""
+        if getattr(self, "_side_ping", None) is not None:
+            self._log("Ping: the last one is still under way.")
+            return False
+        v = getattr(self, "vara", None)
+        live = getattr(v, "live", None)
+        st = live.fresh() if live is not None else None
+        why = gateway_role.ping_busy(False, st)
+        if why:
+            why = why.replace("BPQ32's VerityRF", "VerityRF")
+            self._log(f"Ping: {why} -- a SARA FM ping waits until the VARA FM link is over.")
+            return False
+        if getattr(self, "_vping", None) is not None:
+            self._log("Ping: a VARA Ping is under way -- try again when it's done.")
+            return False
+        self._log("Ping: VerityRF is idle (the Winlink VARA FM session stays open) -- SARA FM's modem starts "
+                  "beside it for this ping, then stops again.")
+        self._connect()
+        if not self.engine:
+            return False
+        self._side_ping = True
+        return True
+
+    def _side_ping_end(self):
+        """The ping answered or timed out: SARA FM's modem stops; VerityRF
+        carries the Winlink VARA FM session on."""
+        if getattr(self, "_side_ping", None) is None:
+            return
+        self._side_ping = None
+        if getattr(self, "vara", None) is None:                # VerityRF left meanwhile: SARA stays
+            return
+        if self.bridge:
+            self._stop_bridge()
+        if self.engine:
+            ptt = getattr(self.engine, "ptt", None)
+            self.engine.stop()
+            self.engine = None
+            if ptt is not None:
+                self._adopt_stuck_ptt(ptt, "SARA FM's PTT")
+        self._log("Ping done: SARA FM's modem stopped again; VerityRF has the radio for the VARA FM session.")
+
+    def _vara_ping_picture(self, r):
+        """v0.9.231 (DW3IRF): the phone's ping picture -- the S/N boxes -- drew
+        only SARA FM pings, so a VARA Ping's answer showed as nothing there
+        (it was only in the log and a line under the status). Now it fills the
+        same boxes: you hear them, they hear you; VARA's VU as advice."""
+        if not r:
+            return
+        try:
+            App._vara_ping_picture_fill(self, r)
+        except Exception:
+            pass                        # the picture is a nicety; never break a ping over it
+
+    def _vara_ping_picture_fill(self, r):
+        rec = lambda **kw: App._ping_rec(self, **kw)
+        call = self.call_var.get().strip().upper()
+        target = str(r.get("target") or self.target_var.get().strip().upper())
+        if r.get("ok") and r.get("snr") is not None:
+            adv = ["VARA FM ping"]
+            if r.get("vu") is not None or r.get("their_vu") is not None:
+                adv.append(f"VU here {r.get('vu', '--')} dB, at {target} {r.get('their_vu', '--')} dB")
+            rec(state="ok", seq="vara", local=call, remote=target,
+                           you=[r.get("snr"), None],
+                           they=[r.get("their_snr"), None] if r.get("their_snr") is not None else None,
+                           carriers=[None, None], rtt=None, advice=adv)
+        else:
+            rec(state="timeout", seq="vara", local=call, remote=target, you=None, they=None,
+                           carriers=[None, None], rtt=None,
+                           advice=["VARA FM ping: " + str(r.get("error") or "no answer")])
+
+    def _vara_tune_picture(self, vp, r):
+        """v0.9.232 (DW3IRF: "VARA Tune ... no result even at the end"): 0.9.231
+        put only the summary text in the phone's ping picture and left the
+        boxes empty -- a Tune result carries no single ping. The boxes now
+        show the best drive level's averages: their S/N of you, and yours of
+        them; under them, each level tried."""
+        call = self.call_var.get().strip().upper()
+        target = str(getattr(vp, "target", "") or r.get("target") or "").upper()
+        best = r.get("best")
+        rows = (getattr(getattr(vp, "stats", None), "by_drive", None) or {}).get(best) if best is not None else None
+        if r.get("ok") and rows:
+            avg = vara_ping.DriveStats._avg
+            they, you = avg([x[0] for x in rows]), avg([x[2] for x in rows])
+            adv = [f"VARA Tune: best drive {best} dB ({r.get('replies', 0)} of {r.get('pings', 0)} answered)"]
+            adv += [str(x) for x in (r.get("summary") or [])]
+            App._ping_rec(self, state="ok", seq="vara", local=call, remote=target,
+                          you=[you, None] if you is not None else None,
+                          they=[they, None] if they is not None else None,
+                          carriers=[None, None], rtt=None, advice=adv[:6])
+        else:
+            App._ping_rec(self, state="timeout", seq="vara", local=call, remote=target, you=None, they=None,
+                          carriers=[None, None], rtt=None, advice=[vara_ping.tune_text(r)])
+
+    def _vara_no_answer_hint(self, target) -> str:
+        """v0.9.238 (DV1UK-10 pinging DW1IRF-10 on VARA FM: no answer twice).
+        On VARA FM only a VerityRF / VARA FM that is running and listening
+        answers, and only to the callsign its VARA program registered."""
+        t = str(target or "").upper()
+        base = t.split("-")[0]
+        return ("  Why a VARA FM ping goes unanswered: (1) the station answers only while its VARA program is "
+                "open and listening -- a gateway's BPQ32 / RMS Packet VARA port, or a volunteer's Winlink "
+                "Express VARA FM session; a volunteer's SARA FM alone doesn't answer VARA FM. (2) It answers "
+                "only to the callsign that program registered" + (f": {t} is not {base} -- try {base} too"
+                                                                   if t != base else "")
+                + ". (3) Wide and narrow don't hear each other: both ends must use the same VARA FM bandwidth.")
+
+    def _sweep_orphans(self):
+        """At start: a VerityRF a SARA FM started and then left behind (ended
+        from Task Manager, a crash) still holds the sound card and can key
+        the radio. Find it and stop it."""
+        def work():
+            try:
+                done = vara_mode.stop_orphans()
+            except Exception as e:
+                done = [(None, "", str(e))]
+            self.after(0, lambda: App._orphans_done(self, done))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _orphans_done(self, done):
+        for pid, cmd, err in done:
+            if pid is None:
+                continue
+            if err:
+                self._log(f"WARNING: a VerityRF left running by an earlier SARA FM (process {pid}) could not "
+                          f"be stopped ({err}). End verityrf.exe in Task Manager: it holds the sound card "
+                          f"and can key the radio.")
+            else:
+                self._log(f"Stopped a VerityRF left running by an earlier SARA FM (process {pid}): {cmd}")
+        if any(pid and not err for pid, _, err in done):
+            e = self.engine
+            if e is None or not getattr(e, "_ptt_keyed", False):
+                self._vara_backstop(quiet=True)                # it may have left the PTT latched
+
+    def _stop_vara(self, quiet: bool = False):
+        v, self.vara = getattr(self, "vara", None), None
+        if v is None:
+            return
+        how = v.stop()
+        App._stop_ptt_server(self)                              # v0.9.226: after VerityRF let go
+        self._drain_vara(v)
+        App._speed_reset(self)                                  # v0.9.200: back to SARA's scale
+        if not quiet:
+            self._log(f"VARA mode: VerityRF stopped ({how}).")
+        self._vara_backstop(quiet=quiet)
+
+    def _poll_vara(self):
+        self._drain_vara(self.vara)
+        App._vara_live(self, self.vara)
+
+    def _vara_live(self, v):
+        """v0.9.198: VerityRF's status port (~4 a second) on SARA FM's gauges
+        and lamps while a link is up; between links the last session's
+        figures stay held (_vara_gauges)."""
+        live = getattr(v, "live", None) if v is not None else None
+        if live is None:
+            return
+        early = (not getattr(live, "ever_connected", True)
+                 and live.clock() - getattr(live, "_t0", 0) < getattr(live, "FIRST_FOR_S", 0))
+        if live.error and not early and getattr(self, "_vara_live_note", None) != live.error:
+            self._vara_live_note = live.error
+            self._log(f"VARA mode: no live readings from VerityRF's status port ({live.error}); "
+                      f"the gauges show each session when it ends.")
+        st = live.fresh()
+        if st is None:
+            return
+        view = vara_mode.live_view(st)
+        if view.get("peer"):
+            self._vara_last_peer = view["peer"]                 # v0.9.208: for the session line
+        try:
+            if getattr(self, "tx_lamp", None) is not None:
+                self.tx_lamp.set(view["ptt"])
+                self.rx_lamp.set(view["rx"])
+            g = getattr(self, "gauge", None)
+            if g is not None and view["level_db"] is not None and not view["ptt"]:
+                g.set_level(view["level_db"])
+            if view["linked"]:
+                sp = getattr(self, "speed_gauge", None)
+                if sp is not None:
+                    # v0.9.201: delivered, like SARA's SPEED; VARA's level rate in the caption
+                    rate = App._vara_delivered(self).update(st)
+                    App._speed_fit(self, rate or 0)
+                    sp.set_value(rate or 0, vara_mode.speed_caption(rate, view))
+                sn = getattr(self, "snr_gauge", None)
+                if sn is not None and view["snr"] is not None:
+                    verdict = tuning.snr_verdict(view["snr"]).split()[0]
+                    color = {"excellent": sn.GREEN_LIT, "good": sn.GREEN_LIT,
+                             "marginal": sn.AMBER_LIT}.get(verdict, sn.RED_LIT)
+                    sn.set_value(view["snr"], f"S/N {view['snr']:+.0f} dB  VARA", color)
+        except Exception:
+            pass
+        web = getattr(self, "web", None)
+        if web is not None:
+            try:
+                if view["ptt"]:
+                    web.note_lamp("tx")
+                elif view["rx"]:
+                    web.note_lamp("rx")
+            except Exception:
+                pass
+
+    def _drain_vara(self, v):
+        if v is None:
+            return
+        rate = getattr(self, "_vara_rate", None) or vara_mode.LineRate()
+        self._vara_rate = rate
+        while True:
+            try:
+                item = v.events.get_nowait()
+            except queue.Empty:
+                break
+            if item[0] == "line":
+                _, line, ev = item
+                show, note = rate.admit(ev is not None)
+                if note:
+                    self._log("VerityRF: " + note)
+                if show:
+                    self._log("VerityRF: " + line)
+                if ev and ev.get("kind") == "session":
+                    # v0.9.208: when we call, VerityRF's activity log names OUR call ("DW1IRF
+                    # connected"); the station is the one its status port shows as the peer
+                    mine = self.call_var.get().strip().upper().split("-")[0] if hasattr(self, "call_var") else ""
+                    if mine and str(ev.get("peer") or "").upper().split("-")[0] == mine:
+                        lv = getattr(v, "live", None)
+                        far = ((getattr(lv, "latest", None) or {}).get("peer")
+                               or getattr(self, "_vara_last_peer", None))
+                        if far:
+                            ev = dict(ev, peer=far)
+                    self._log("VARA mode: " + vara_mode.session_text(ev))
+                if ev:
+                    App._vara_gauges(self, ev, v)
+            elif item[0] == "exit":
+                _, rc, expected = item
+                if not expected and v is getattr(self, "vara", None):
+                    self._on_vara_exit(v, rc)
+        if v is getattr(self, "vara", None):
+            txt = f"Running — {App._modem_mode(self)}: {v.status_text()}"
+            if txt != getattr(self, "_vara_status_shown", None):
+                self._vara_status_shown = txt
+                self.status_var.set(txt)
+
+    def _vara_delivered(self):
+        d = getattr(self, "_vara_rate_meter", None)
+        if d is None:
+            d = self._vara_rate_meter = vara_mode.Delivered()
+        return d
+
+    def _speed_fit(self, bps):
+        """v0.9.200: SPEED's scale grows to VerityRF's speed (see vara_mode.speed_scale)."""
+        sp = getattr(self, "speed_gauge", None)
+        if sp is None or not hasattr(sp, "set_scale"):
+            return
+        hi, majors = vara_mode.speed_scale(bps, getattr(sp, "hi", 3000))
+        sp.set_scale(0, hi, majors)
+
+    def _speed_reset(self):
+        sp = getattr(self, "speed_gauge", None)
+        if sp is not None and hasattr(sp, "set_scale"):
+            hi, majors = vara_mode.SPEED_SCALES[0]
+            sp.set_scale(0, hi, majors)
+            sp.set_value(None, "idle")
+
+    def _vara_gauges(self, ev, v):
+        """v0.9.197: VerityRF's sessions on SARA FM's S/N and SPEED gauges --
+        held values after each session, the way SARA FM's own show the last
+        frame. Live readings wait on VerityRF's status port (8320)."""
+        k = ev.get("kind")
+        sp = getattr(self, "speed_gauge", None)
+        sn = getattr(self, "snr_gauge", None)
+        try:
+            if k == "connected" and sp is not None:
+                sp.set_value(None, f"VARA link: {ev.get('call')}")
+            elif k == "session":
+                if sp is not None:
+                    App._speed_fit(self, ev.get("bps") or 0)
+                    sp.set_value(ev.get("bps") or 0, f"{ev.get('bps') or 0} bps  VARA (last session)")
+                snr = ev.get("snr")
+                if sn is not None and snr is not None:
+                    verdict = tuning.snr_verdict(snr).split()[0]
+                    color = {"excellent": sn.GREEN_LIT, "good": sn.GREEN_LIT,
+                             "marginal": sn.AMBER_LIT}.get(verdict, sn.RED_LIT)
+                    sn.set_value(snr, f"S/N {snr:+.0f} dB  VARA", color)
+        except Exception:
+            pass
+
+    def _on_vara_exit(self, v, rc):
+        """VerityRF quit by itself: release the radio, then start it again --
+        a few times (see vara_mode.Restarts), never in a loop."""
+        if getattr(self, "door", None) is not None:             # v0.9.199: Auto
+            self._log(f"WARNING: VerityRF stopped by itself (exit code {rc}) -- its last lines above say why. "
+                      f"Auto: back to SARA.")
+            self._vara_backstop()
+            self.vara = None
+            App._speed_reset(self)
+            self.door.clear_target()
+            self.door.drop(quiet=True)
+            self._vara_inner = None
+            self._vara_leaving = False
+            self._connect()
+            return
+        self._log(f"WARNING: VerityRF stopped by itself (exit code {rc}) -- its last lines above say why.")
+        self._vara_backstop()
+        restarts = getattr(self, "_vara_restarts", None) or vara_mode.Restarts()
+        self._vara_restarts = restarts
+        if restarts.allow():
+            self._log(f"VARA mode: starting VerityRF again in {self.VARA_RESTART_DELAY_MS // 1000} s.")
+            self.after(self.VARA_RESTART_DELAY_MS, lambda: self._restart_vara(v))
+            return
+        self._log("VARA mode: VerityRF stopped by itself 3 times in 10 minutes, so it is left stopped. "
+                  "Settings > Devices > Check VerityRF shows what it reports about itself.")
+        self.vara = None
+        self.status_var.set("Stopped — VerityRF kept stopping")
+        self.connect_btn.configure(text="Start")
+        self._update_mode_controls()
+
+    def _restart_vara(self, old):
+        if getattr(self, "vara", None) is not old:      # stopped or switched meanwhile
+            return
+        self.vara = None
+        self._connect_vara()
+
+    def _ptt_release_args(self):
+        """(method, kwargs) to release SARA FM's PTT line, without asking
+        anything -- kwargs None if there is no line, or it can't be told
+        which one (two RA-Boards and no choice made)."""
+        m = self.ptt_var.get()
+        try:
+            if m == PTT_CM108:
+                boards = getattr(self, "_ra_boards", None) or []
+                if boards:
+                    sel = self.ra_board_combo.current()
+                    path = boards[sel if sel >= 0 else 0][1]
+                else:
+                    now = enumerate_ra_boards()
+                    if len(now) != 1:
+                        return m, None
+                    path = now[0][1]
+                pin = int(self.gpio_pin_var.get().split("(")[1].rstrip(")"), 16)
+                return m, {"ra_board_path": path, "gpio_pin": pin}
+            if m in (PTT_RTS, PTT_DTR):
+                port = self.serial_port_var.get().strip()
+                return m, ({"port": port} if port else None)
+            if m == PTT_CIV:
+                port = self.serial_port_var.get().strip()
+                addr = ptt_mod.civ_address_from(self.civ_addr_var.get())
+                baud = int((self.civ_baud_var.get() or "19200").strip())
+                return m, ({"port": port, "baudrate": baud, "civ_address": addr} if port and addr else None)
+            if m == PTT_PIGPIO:
+                return m, {"pi_gpio_pin": int(self.pi_gpio_var.get().strip())}
+        except Exception:
+            return m, None
+        return m, None
+
+    def _vara_backstop(self, quiet: bool = False):
+        """After VerityRF has exited: release the radio's PTT line ourselves.
+        On Windows it is usually terminated, so it can't; a CM108 latches the
+        line. Run here and now -- before anything can key the radio again."""
+        m, kw = self._ptt_release_args()
+        if kw is None:
+            if not quiet and m not in (PTT_VOX, PTT_HAMLIB):
+                self._log(f"VARA mode: could not tell which {m} line to release after VerityRF -- "
+                          f"if the radio is still transmitting, unplug its interface.")
+            return
+        try:
+            ok, what = ptt_mod.release_line(m, **kw)
+        except Exception as e:
+            ok, what = False, str(e)
+        if not ok:
+            self._log(f"WARNING: after VerityRF stopped, SARA FM could not release the PTT ({what}) -- "
+                      f"check the radio is not still transmitting.")
+        elif not quiet:
+            self._log(f"VARA mode: {what} after VerityRF (a backstop -- VerityRF may not have).")
+
+    def _check_verityrf(self):
+        exe = self._verityrf_exe()
+        if exe is None:
+            self._log("Check VerityRF: its engine (verityrf) was not found. Looked in: "
+                      + "; ".join(vara_mode.candidates(self._verityrf_explicit(), app_dir())[:6]))
+            return
+        sara = {"input_device": self._dev_name(self.in_dev_var.get()),
+                "output_device": self._dev_name(self.out_dev_var.get()),
+                "ptt": self.ptt_var.get(), "kiss_port": self.kiss_port_var.get().strip()}
+        self._log(f"Checking VerityRF ({exe}) -- this takes a few seconds...")
+
+        use_sara = App._vara_use_sara(self)
+
+        def worker():
+            outputs = {}
+            try:
+                lines = vara_mode.check(exe, sara, outputs=outputs)
+            except Exception as e:
+                lines = [f"Check VerityRF failed: {e}"]
+            if use_sara:                                      # v0.9.195
+                try:
+                    extra, env, problems = App._vara_sara_args(self, exe, outputs.get("--list-devices", ""))
+                    if problems:
+                        lines += ["VARA mode would NOT start with SARA FM's settings:"] + ["  - " + p for p in problems]
+                    else:
+                        lines.append("VARA mode will start VerityRF with SARA FM's settings: "
+                                     + vara_mode.command_text(vara_mode.build_command(exe, App._modem_mode(self)
+                                                                                      if (vara_mode.is_vara(App._modem_mode(self)) or vara_mode.is_auto(App._modem_mode(self)))
+                                                                                      else vara_mode.MODE_VARA_WIDE,
+                                                                                      "", extra))
+                                     + (f"  [{', '.join(f'{k}={x}' for k, x in env.items())}]" if env else ""))
+                except Exception as e:
+                    lines.append(f"VARA mode: could not work out VerityRF's options: {e}")
+            self.after(0, lambda: self._vara_check_done(lines))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _verityrf_setup(self):
+        import verityrf_setup_window
+        w = getattr(self, "_vrf_setup_win", None)
+        try:
+            if w is not None and w.winfo_exists():
+                w.lift()
+                return
+        except tk.TclError:
+            pass
+        exe = self._verityrf_exe() or ""
+        self._vrf_setup_win = verityrf_setup_window.VerityRFSetup(
+            self, exe=exe, log=self._log, boards_fn=ptt_mod.cm108_usb_ids,
+            radio_lock=getattr(self, "radio_lock_name", "") or gateway_role.lock_name(getattr(self, "radio_number", 1)),
+            radio=getattr(self, "radio_number", 1),
+            drive=(self.vara_drive_var.get().strip() if hasattr(self, "vara_drive_var") else None),   # v0.9.236
+            sara_board=App._sara_board_path(self),
+            sara_devices=App._sara_device_names(self),
+            sara_digi=(self.digi_alias_var.get().replace(",", " ").split() or [""])[0]
+            if getattr(self, "digi_var", None) is not None and self.digi_var.get() else "")
+
+    def _sara_device_names(self):
+        """v0.9.219: SARA FM's own input and output sound card, by name."""
+        try:
+            return (self._dev_name(self.in_dev_var.get()), self._dev_name(self.out_dev_var.get()))
+        except Exception:
+            return ("", "")
+
+    def _sara_board_path(self):
+        """v0.9.217: the RA-Board chosen in Settings > Devices (its USB path), or None."""
+        try:
+            boards = getattr(self, "_ra_boards", None) or []
+            sel = self.ra_board_combo.current()
+            return boards[sel if sel >= 0 else 0][1] if boards else None
+        except Exception:
+            return None
+
+    def _vara_check_done(self, lines):
+        self._vara_check_lines = list(lines)
+        for ln in lines:
+            self._log(ln)
+        # v0.9.211 (K6IRF: "nothing happened"): the result in front of the Devices window
+        # too, not only in the log behind it
+        if getattr(self, "_autorun", False) or getattr(self, "_show_check_box", False):
+            try:
+                parent = getattr(self, "devices_win", None)
+                parent = parent if parent is not None and parent.winfo_viewable() else self
+                messagebox.showinfo("Check VerityRF", "\n".join(lines[:30]) or "No result.", parent=parent)
+            except Exception:
+                pass
+
+    def _vara_report_line(self) -> str:
+        mode = App._modem_mode(self)
+        if App._is_always_on(self):                              # v0.9.243
+            k = getattr(self, "_own_vrf", None)
+            e = getattr(k, "engine", None)
+            now = (f"VerityRF on VARA port {App._vara_port(self)} (VARA FM {getattr(self, 'own_vrf_bw', 'narrow')}): "
+                   f"{e.status_text()}" if e is not None and e.running
+                   else ("VerityRF left stopped after repeated exits" if getattr(k, "gave_up", False)
+                         else "VerityRF not running"))
+            return f"Always on -- SARA on the KISS port and {now}"
+        if vara_mode.is_auto(mode):                              # v0.9.199
+            v = getattr(self, "vara", None)
+            d = getattr(self, "door", None)
+            now = (f"VerityRF for a VARA program -- {vara_mode.command_text(v.cmd)}: {v.status_text()}"
+                   if v is not None else "SARA")
+            return (f"{mode} -- now {now}; VARA port {App._vara_port(self)} "
+                    f"{'listening' if d is not None else 'NOT listening'}")
+        if not vara_mode.is_vara(mode):
+            return "SARA (SARA FM's own modem)"
+        v = getattr(self, "vara", None)
+        if v is None:
+            return f"{mode} -- VerityRF not running"
+        out = f"{mode} -- {vara_mode.command_text(v.cmd)}: {v.status_text()}"
+        if v.sessions:
+            out += f"; {v.last_session_text()}"
+        return out
 
     # ── mode switching (Ping/Pong Test vs BPQ32/KISS Bridge) ──────────
     def _on_mode_change(self):
@@ -2879,7 +5268,9 @@ class App(tk.Tk):
                                        on_target=self._ping_target_changed,
                                        rx_var=self.rx_gain_db_var, tx_var=self.tx_level_var,
                                        loc_var=self.target_loc_var, prof_var=self.target_prof_var,
-                                       on_save=self._save_target, on_remove=self._remove_target)
+                                       on_save=self._save_target, on_remove=self._remove_target,
+                                       on_vara_ping=lambda: App._vara_ping(self),
+                                       on_vara_tune=lambda: App._vara_tune(self))
             try:  # open beside the main window, kept on screen
                 self.update_idletasks()
                 x = min(self.winfo_rootx() + self.winfo_width() + 10,
@@ -2929,9 +5320,17 @@ class App(tk.Tk):
                 self.update_lbl.pack(side="right", padx=8)
             self._log(f"A new SARA FM version is available: {v} (this is {update_check.short(ofdm.VERSION)}). "
                       f"Download: {self._update_url}")
+            notes = getattr(res, "notes", "") or ""
+            if notes:
+                self._log(f"  What's new in {v}: {notes}")
             if manual:
+                direct = self._update_url.lower().split("?")[0].endswith((".exe", ".zip", ".msi"))
                 if messagebox.askyesno("SARA FM", f"SARA FM {v} is available (this is "
-                                       f"{update_check.short(ofdm.VERSION)}).\n\nOpen the download page?"):
+                                       f"{update_check.short(ofdm.VERSION)})."
+                                       + (f"\n\n{notes}" if notes else "")
+                                       + ("\n\nDownload it now? Your browser saves the installer; run it "
+                                          "to update (your settings are kept)." if direct
+                                          else "\n\nOpen the download page?")):
                     self._open_update_page()
         elif manual:
             self._log(f"SARA FM is up to date ({update_check.short(ofdm.VERSION)}).")
@@ -2994,8 +5393,55 @@ class App(tk.Tk):
         except Exception:
             pass
 
-    def _send_ping(self, modulation: int | None = None, want_carrier: bool = False):
-        if not self.engine or not self._ping_allowed():
+    def _note_peer_version(self, call: str, ver) -> None:
+        """Remember what a station answered, so the Stations list can show it
+        without probing again. Memory only -- a version is a fact about the
+        software running right now, and writing it to the settings file would
+        leave a stale number behind after that station updates."""
+        try:
+            d = getattr(self, "_peer_versions", None)
+            if d is None:
+                d = self._peer_versions = {}
+            d[(call or "").upper()] = tuple(ver)
+            if getattr(self, "_version_probe", None):
+                self._version_probe = None
+        except Exception:
+            pass
+
+    # ── the version probe (v0.9.188) ────────────────────────────────
+    # Its own action, not part of every ping, and the reason is in
+    # protocol.PING_FLAG_VERSION: a station older than 0.9.188 running in
+    # bridge mode -- which is how every gateway runs -- refuses a ping whose
+    # flag byte carries a bit it does not know. It does not ignore the bit;
+    # it stops seeing the frame as a ping. On an ordinary ping that would
+    # turn a working gateway into one that looks dead.
+    #
+    # Confined to a probe the operator chose, silence becomes an answer
+    # rather than a mystery: an ordinary ping to the same station still
+    # works, so no reply here means "older than 0.9.188".
+    def _send_version_probe(self):
+        target = self.target_var.get().strip().upper() or "*"
+        self._log(f"Version probe to {target}...")
+        self._log("  (No reply to this, when an ordinary Ping works, means "
+                  "that station runs a version older than 0.9.188.)")
+        self._version_probe = {"target": target, "at": time.time()}
+        self._send_ping(want_version=True)
+
+    def _send_ping(self, modulation: int | None = None, want_carrier: bool = False,
+                   want_version: bool = False):
+        if not self.engine:
+            v = getattr(self, "vara", None)
+            if v is not None and v.running:                     # v0.9.194
+                # v0.9.219 (K6IRF): in Auto, with a Winlink VARA FM session open, SARA FM's modem
+                # comes back beside VerityRF for this one ping
+                if not (vara_mode.is_auto(App._modem_mode(self)) and App._side_ping_start(self)):
+                    if not vara_mode.is_auto(App._modem_mode(self)):
+                        self._log("Ping is SARA FM's own: switch the Modem to SARA or Auto (Settings > Devices) "
+                                  "to ping.")
+                    return
+            else:
+                return
+        if not self._ping_allowed():
             return
         my_call = self.call_var.get().strip().upper()
         target = self.target_var.get().strip().upper() or "*"
@@ -3015,7 +5461,7 @@ class App(tk.Tk):
         # v0.9.52: every ping asks for the data-carrier S/N (v0.9.14+ answer it):
         # the Ping window shows it -- it's what Tune TX goes by
         payload = proto.make_ping(my_call, target, seq, want_carrier=True,
-                                  ask_quieter=quieter)
+                                  ask_quieter=quieter, want_version=want_version)
         self.outstanding[seq] = time.time()
         self._ping_sent_t = getattr(self, "_ping_sent_t", {})
         self._ping_sent_t[seq] = time.time()
@@ -3029,6 +5475,8 @@ class App(tk.Tk):
         if quieter:
             mod_label += ", asks for a quieter reply"
         self._log(f"TX PING  seq={seq}  {my_call} -> {target}  [{mod_label}]")
+        if getattr(self, "_side_ping", None) is True:            # v0.9.219: which ping it was
+            self._side_ping = seq
         log_csv_row(my_call=my_call, peer_call=target, seq=seq, event="TX_PING",
                     note=self.modulation_var.get())
         threading.Thread(target=self._transmit_thread, args=(payload, mod), daemon=True).start()
@@ -3127,6 +5575,8 @@ class App(tk.Tk):
             pass
 
     def _check_timeout(self, seq, my_call, target):
+        if getattr(self, "_side_ping", None) == seq:            # v0.9.219
+            self.after(300, lambda: App._side_ping_end(self))
         if seq in self.outstanding:
             del self.outstanding[seq]
             self._log(f"TIMEOUT  seq={seq} — no pong from {target}")
@@ -3161,6 +5611,10 @@ class App(tk.Tk):
         return s
 
     # ── DCD (v0.7.7) ────────────────────────────────────────────────
+    RADIO_LABELS = {1: "Radio 1 (the first, e.g. VHF)", 2: "Radio 2 (the second, e.g. UHF)"}   # v0.9.235
+    ROLE_LABELS = {gateway_role.ROLE_VOLUNTEER: "Volunteer station",            # v0.9.216
+                   gateway_role.ROLE_ALWAYS_ON: "Volunteer, always on",       # v0.9.243
+                   gateway_role.ROLE_GATEWAY: "PAREDN gateway"}
     DCD_LABELS = {"auto": "Auto", "sara": "SARA-PP signals only", "off": "Off (never wait)"}
     DCD_STUCK_LOG_S = 15.0
 
@@ -3204,6 +5658,10 @@ class App(tk.Tk):
         """v0.9.33: TX / RX lamps (keyed; a SARA frame arriving)."""
         e = self.engine
         tx = bool(e is not None and getattr(e, "_ptt_keyed", False))
+        # v0.9.193: lit while a release has failed too. A failed release used
+        # to put the lamp OUT (the key-down clears it either way) -- dark in
+        # exactly the case where the radio may be on the air.
+        tx = tx or App._ptt_stuck_anywhere(self)
         rx = False
         try:
             rx = bool(e is not None and e.receiver.receiving_frame())
@@ -3270,8 +5728,13 @@ class App(tk.Tk):
                 parts.append(f"fill tone {e._fill_ema:+.0f} dB (busy at +{audio_io.FILL_DETECT_DB:.0f})")
         except Exception:
             pass
-        parts.append("If nobody is transmitting, set DCD Mode to 'SARA-PP signals only' "
-                     "and please send this log.")
+        if getattr(e, "dcd_mode", "auto") == "sara":           # v0.9.240: it already is
+            parts.append("If nobody is transmitting, something at the input is whistling near 1 kHz "
+                         "(hum, a sound-card or USB whine, or a carrier) -- check the cabling and the "
+                         "interface's ground, and please send this log.")
+        else:
+            parts.append("If nobody is transmitting, set DCD Mode to 'SARA-PP signals only' "
+                         "and please send this log.")
         return "  ".join(parts)
 
     # ── signal display (v0.7.0) ─────────────────────────────────────
@@ -3360,7 +5823,11 @@ class App(tk.Tk):
         hop, _ = link_adapt.first_frame_hops(payload)      # v0.9.37: the radio hop
         if not hop:
             return payload
-        return link_adapt.attach_report(payload, self.link_stats.take_report(hop))
+        payload = link_adapt.attach_report(payload, self.link_stats.take_report(hop))
+        lv = App._ll(self).next_frame(hop) if App._ll(self) is not None else None
+        if lv is None:
+            return payload
+        return link_adapt.attach_level_tag(payload, lv[0]), lv[1]           # v0.9.239
 
     def _note_link(self, frame):
         """GUI thread, bridge frames from the other station: record how we
@@ -3375,7 +5842,8 @@ class App(tk.Tk):
         except Exception:
             pass
         self.link_stats.on_frame(src, frame.modulation, link_adapt.link_snr_db(frame), frame.fec_corrected,
-                                 len(frame.payload), carrier_snr_db=link_adapt.carrier_snr_db(frame))
+                                 len(frame.payload), carrier_snr_db=link_adapt.carrier_snr_db(frame),
+                                 louder=link_adapt.split_level_tag(frame.payload))       # v0.9.239
         rep = link_adapt.split_report(frame.payload)
         if rep is not None and not self._report_for_me(frame.payload, hop):
             rep = None             # v0.9.37: a report on another hop (digipeated traffic)
@@ -3387,6 +5855,93 @@ class App(tk.Tk):
                           + f", FEC up to {rep.fec_max_pct}%, {rep.n_ok} ok / {rep.n_bad} lost]")
             if self._auto():
                 self.speed.on_report(src, rep)
+            App._level_report(self, src, rep)                                  # v0.9.239
+
+    # ── v0.9.239: the far station sets our level (link_adapt.LevelLoop) ──
+    def _ll(self):
+        """self.level_loop, or None -- safe on test stand-ins (no Tk init)."""
+        try:
+            return vars(self).get("level_loop")
+        except TypeError:
+            return None
+
+    def _level_report(self, src, rep):
+        ll = App._ll(self)
+        if ll is None:
+            return
+        msg = ll.on_report(src, rep)
+        if self._verbose_rx and rep.level_delta_q is not None:
+            self._log(f"  [level: {src} decodes our louder frames {rep.level_delta_q / 4:+.2f} dB vs quieter "
+                      f"({rep.level_n[1]} / {rep.level_n[0]} frames); our offset {ll.offset(src):+.1f} dB]")
+        if msg:
+            self._log(msg)
+            try:
+                self._save_settings()
+            except Exception:
+                pass
+
+    def _apply_auto_level(self):
+        ll = App._ll(self)
+        v = getattr(self, "auto_level_var", None)
+        if ll is not None and v is not None:
+            ll.enabled = bool(v.get())
+
+    def _on_auto_level_change(self):
+        App._apply_auto_level(self)
+        self._save_settings()
+        self._log("Automatic TX level ON: in every session the other station measures our level and we "
+                  "follow it (for each station on its own); the TX level setting is where it starts."
+                  if self.auto_level_var.get() else
+                  "Automatic TX level off: the TX level setting is used as it is.")
+
+    def _level_summary(self) -> str:
+        ll = App._ll(self)
+        if ll is None:
+            return "n/a"
+        d = ll.to_dict()
+        fl = ll.floors()
+        on = "on" if ll.enabled else "off"
+        return on + ("   per station: " + ", ".join(
+            f"{k} {v:+.1f} dB" + (f" (not below {fl[k]:+.1f})" if k in fl else "") for k, v in sorted(d.items()))
+                     if d else "   (no station moved from the TX level setting yet)")
+
+    # ── v0.9.221: simple / advanced settings ─────────────────────────
+    def _apply_advanced(self):
+        """Show the whole of SARA Setup and Devices, or just what a VARA FM
+        user expects (K6IRF's list): callsign, gauge title, ping callsigns, KISS
+        port; sound card and PTT."""
+        show = bool(self.advanced_var.get()) if hasattr(self, "advanced_var") else True
+        for box, items in getattr(self, "_simple_layout", ()):
+            for w, _info, _keep in items:
+                w.pack_forget()
+            for w, info, keep in items:
+                if show or keep:
+                    w.pack(**info)
+
+    def _on_advanced_change(self):
+        App._apply_advanced(self)
+        self._save_settings()
+
+    def _ping_calls(self) -> set:
+        """v0.9.218: the callsigns this station answers SARA FM pings to: its own,
+        and Setup's "Also answer pings to" (a gateway's DV1UK-10)."""
+        out = {self.call_var.get().strip().upper()}
+        v = getattr(self, "ping_also_var", None)
+        if v is not None:
+            out |= {c.strip().upper() for c in v.get().replace(";", ",").replace(" ", ",").split(",")}
+        return {c for c in out if c}
+
+    def _ping_answer_as(self, msg):
+        """The callsign to answer this PING as, or None if it isn't for us. A
+        ping to the gateway callsign is answered by that callsign, so the
+        caller sees the station it called."""
+        my_call = self.call_var.get().strip().upper()
+        if not my_call:
+            return None
+        to = (msg.to_call or "").strip().upper()
+        if to == proto.BROADCAST:
+            return my_call
+        return to if to in App._ping_calls(self) else None
 
     def _my_calls(self) -> set:
         """This station's callsign and digipeater alias, normalized."""
@@ -4122,6 +6677,10 @@ class App(tk.Tk):
             "my_clip": isinstance(getattr(self.engine, "raw_peak", None), (int, float))
                        and self.engine.raw_peak >= tuning.CLIP_RAW_PEAK,
             "rx_note": at.get("note") or "",
+            # v0.9.187: the level the RX half actually settled at. Without it
+            # the baseline would hold a gain figure with nothing to say what
+            # that gain achieved, and a gain alone cannot be compared.
+            "my_level_dbfs": (f.level_dbfs if f is not None else None),
         }
         if not problem and f is not None and self.engine:
             self._log("Auto-Tune: now tuning the TX level (Tune TX)...")
@@ -4151,6 +6710,63 @@ class App(tk.Tk):
             my_clip=ctx.get("my_clip", False), their_replies_clipped=ctx.get("clipped", False),
             rx_note=ctx.get("rx_note", ""), gateway_self=self._is_gateway())
 
+    # ── the station baseline (v0.9.187) ─────────────────────────────
+    # A gateway's audio is only as good as the last time somebody AT that
+    # gateway tuned it. A user tuning TO it changes nothing there, which is
+    # correct -- the gateway is the fixed reference -- but it also meant
+    # nothing ever recorded what the reference was. A reference that drifts
+    # takes every station tuned against it with it, and stays
+    # self-consistent while being wrong.
+    #
+    # So the numbers that already pass through the end of a tune get written
+    # down. No extra transmissions, nothing changed, and a second tune
+    # against the same station can be compared with the first.
+    BASELINE_FILE = "paredn_baseline.txt"
+    BASELINE_MAX_RECORDS = 60
+
+    def _record_baseline(self, ctx: dict, data_db=None, data_flat: bool = False,
+                         status: str = "ok"):
+        try:
+            import baseline
+            try:
+                tx = int(round(float(self.tx_level_var.get())))
+            except (ValueError, AttributeError):
+                tx = None
+            level = ctx.get("my_level_dbfs")
+            rec = baseline.make_record(
+                when=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                callsign=(self.call_var.get().strip().upper()
+                          if hasattr(self, "call_var") else ""),
+                version=ofdm.VERSION,
+                gateway=self._is_gateway(),
+                peer=(ctx.get("target") or "").upper(),
+                status=status,
+                rx_level_dbfs=level,
+                rx_gain_db=self._gain_db(),
+                rx_in_target=(tuning.in_target(level) if level is not None else None),
+                tx_pct=tx,
+                data_carrier_db=data_db,
+                data_flat=data_flat,
+                their_snr_db=ctx.get("their_snr"),
+                their_raw_dbfs=ctx.get("their_raw"),
+                my_input_clipping=ctx.get("my_clip", False),
+            )
+            path = os.path.join(app_dir(), App.BASELINE_FILE)
+            notes = baseline.append_record(path, rec, App.BASELINE_MAX_RECORDS)
+            self._log(baseline.summary_line(rec))
+            for n in notes:
+                # Drift is the whole point of keeping the file, so it is said
+                # out loud in the log rather than left for someone to find.
+                self._log("  -> " + n)
+        except Exception as e:
+            # Never let bookkeeping break a tune. A station that would not
+            # finish tuning because a log file was read-only would be a far
+            # worse bargain than a missing record.
+            try:
+                self._log(f"(baseline not recorded: {type(e).__name__}: {e})")
+            except Exception:
+                pass
+
     def _show_tune_verdict(self, verdict, target: str | None = None):
         """v0.9.78: the one answer, in the big banner, the Ping window and the log."""
         state, head, action = verdict
@@ -4174,6 +6790,7 @@ class App(tk.Tk):
             self._autotune_chain = False
             ctx = getattr(self, "_tune_ctx", {}) or {}
             self._show_tune_verdict(self._verdict_from(ctx, data_db=None))
+            self._record_baseline(ctx, data_db=None, status="stopped")
             tgt = self.target_var.get().strip().upper()
             self.after(50, lambda c=tgt: self._store_profile(c, why="Auto-Tune"))
 
@@ -4499,8 +7116,11 @@ class App(tk.Tk):
                 ctx["their_snr"] = sum(pre) / len(pre)
             flat = len(means) > 1 and max(means.values()) - min(means.values()) < 3
             verdict = self._verdict_from(ctx, data_db=means[chosen], data_flat=flat)
+            self._record_baseline(ctx, data_db=means[chosen], data_flat=flat, status="ok")
         elif chain:
             verdict = self._verdict_from(ctx, data_db=None)
+            self._record_baseline(ctx, data_db=None,
+                                  status="no_reply" if not ctx.get("reply", True) else "stopped")
         else:
             verdict = (tuning.tune_verdict(target, reply=False)
                                     if not tt.get("any_reply") else
@@ -4642,7 +7262,8 @@ class App(tk.Tk):
             log_csv_row(my_call=my_call, peer_call=msg.from_call, seq=msg.seq,
                         event="RX_PING", quality=f"{frame.quality:.2f}",
                         note="own_tx_heard_locally" if self_heard else mod_name)
-            if my_call and msg.is_for(my_call) and msg.from_call.upper() != my_call:
+            answer_as = App._ping_answer_as(self, msg)                # v0.9.218: or a gateway call
+            if answer_as and msg.from_call.upper() not in App._ping_calls(self):
                 raw = (frame.level_dbfs - self._gain_db()) if frame.level_dbfs is not None else None
                 car = link_adapt.carrier_snr_db(frame) if msg.want_carrier else None
                 cur = getattr(self.engine, "tx_level", None) if self.engine else None
@@ -4668,9 +7289,15 @@ class App(tk.Tk):
                         lvl = App._pong_level_for(self, msg.from_call, cur)
                         if abs(lvl - cur) < 1e-6:
                             lvl = None
+                # v0.9.188: answer the version probe. Only when asked, so
+                # an ordinary PONG stays exactly the length older stations
+                # accept.
+                ver = (proto.version_tuple(ofdm.VERSION)
+                       if getattr(msg, "want_version", False) else None)
                 threading.Thread(target=self._reply_pong,
                                   args=(msg.from_call, msg.seq, frame.modulation,
-                                        frame.snr_db, raw, my_call, msg.want_carrier, car, lvl),
+                                        frame.snr_db, raw, answer_as, msg.want_carrier, car, lvl,
+                                        ver),
                                   daemon=True).start()
 
         elif msg.msg_type == proto.MSG_PONG:
@@ -4683,6 +7310,24 @@ class App(tk.Tk):
                 getattr(self, "_ping_sent_t", {}).pop(msg.seq, None)
                 rtt_ms = (time.time() - self.outstanding.pop(msg.seq)) * 1000
                 self._log(f"  -> round trip {rtt_ms:.0f} ms  (PASS)")
+                if getattr(self, "_side_ping", None) == msg.seq:      # v0.9.219
+                    self.after(300, lambda: App._side_ping_end(self))
+                # v0.9.188: a version, when the probe asked for one and the
+                # far station was new enough to answer it.
+                ver = getattr(msg, "report_version", None)
+                if ver:
+                    self._log(f"  -> {msg.from_call} runs SARA FM {proto.version_str(ver)}")
+                    self._note_peer_version(msg.from_call, ver)
+                elif (getattr(self, "_version_probe", None)
+                      and self._version_probe.get("target") in
+                          (msg.from_call.upper(), "*")):
+                    # It answered the probe but sent no version: that is a
+                    # station too old to know the flag, yet new enough that
+                    # the unknown bit did not stop it answering -- which is
+                    # what happens outside bridge mode.
+                    self._log(f"  -> {msg.from_call} answered without a version, "
+                              f"so it runs something older than 0.9.188")
+                    self._version_probe = None
                 nq = getattr(self, "_near_q", None)            # v0.9.55: how WE hear them
                 if nq is None:
                     nq = self._near_q = {}
@@ -4733,7 +7378,8 @@ class App(tk.Tk):
     def _reply_pong(self, to_call: str, seq: int, modulation: int = None,
                     snr_db: float | None = None, raw_level_dbfs: float | None = None,
                     my_call: str | None = None, want_carrier: bool = False,
-                    carrier_snr_db: float | None = None, tx_gain: float | None = None):
+                    carrier_snr_db: float | None = None, tx_gain: float | None = None,
+                    version=None):
         # Echo back in the SAME modulation the ping arrived in, not whatever
         # this station's own dropdown happens to be set to -- that way one
         # station can be set to QPSK and tested in both directions without
@@ -4748,7 +7394,8 @@ class App(tk.Tk):
         mod_name = self._mod_name(modulation)
         # v0.7.0: the PONG carries how we heard their PING (two-way report)
         payload = proto.make_pong(my_call, to_call, seq, snr_db, raw_level_dbfs,
-                                  carrier_snr_db, want_carrier)   # v0.9.14: Tune TX
+                                  carrier_snr_db, want_carrier,   # v0.9.14: Tune TX
+                                  version=version)                # v0.9.188
         try:
             if tx_gain is None:
                 self.engine.transmit(payload, modulation=modulation, ignore_dcd=True)  # as in VARA (v0.7.7)
@@ -5000,6 +7647,19 @@ class App(tk.Tk):
         d = os.path.join(self._chat_dir(), "chat_files")
         os.makedirs(d, exist_ok=True)
         return d
+
+    # ── the same terminal, for the phone (v0.9.192) ──────────────────
+    # Field (DW1IRF): "I had the chance to test our Terminal that is
+    # built-in on our SARA FM. We need to add this also in the PI version."
+    # A Pi gateway has no screen, and term_window.py subclasses tk.Toplevel,
+    # so a headless Raspberry Pi OS Lite install cannot even import it.
+    # term_core.HeadlessTerminal is the same session with its text in a list.
+    @property
+    def web_term(self):
+        t = getattr(self, "_web_term", None)
+        if t is None:
+            t = self._web_term = term_core.HeadlessTerminal(self, app_dir())
+        return t
 
     # ── SARA Terminal (v0.9.90) ──────────────────────────────────────
     def open_terminal(self):
@@ -5435,8 +8095,7 @@ class App(tk.Tk):
             msg = proto.PingPongMessage.unpack(frame.payload)
         except Exception:
             return
-        my_call = self.call_var.get().strip().upper()
-        if (msg.msg_type == proto.MSG_PING and msg.to_call in (my_call, proto.BROADCAST)
+        if (msg.msg_type == proto.MSG_PING and App._ping_answer_as(self, msg)
                 and self._session_busy()):
             self._log(f"RX PING  seq={msg.seq}  {msg.from_call} -> {msg.to_call}  "
                       f"{self._signal_str(frame)}  (Winlink session in progress -- not answering)")
@@ -5482,6 +8141,20 @@ class App(tk.Tk):
                 self._update_speed_display()
             if self._speed_tick % 5 == 0:
                 self._update_status_gauges()
+        else:
+            self._ptt_watchdog()                                # v0.9.193: stopped, still watched
+            self._update_lamps()
+            if getattr(self, "vara", None) is not None:         # v0.9.194
+                self._poll_vara()
+        if vara_mode.is_auto(App._modem_mode(self)) or getattr(self, "door", None) is not None:
+            App._poll_door(self)                                # v0.9.199
+        App._poll_gateway(self)                                 # v0.9.216
+        App._drain_thread_log(self)
+        try:                                                    # v0.9.193: a board followed to its
+            for note in ptt_mod.take_ptt_notes():               # new USB name says so when it happens,
+                self._log(note)                                 # not at the next PTT test
+        except Exception:
+            pass
         self._update_cpu()                                      # v0.9.44
         self._check_rx_recording()                              # v0.9.47
         if self.chat_server is not None:                        # v0.9.75
@@ -5494,6 +8167,13 @@ class App(tk.Tk):
                 self.chat_win.refresh_lists()
         except Exception as e:
             self._log(f"Chat error: {e}")
+        # v0.9.192: the phone's terminal needs its clock. The Tk window ticks
+        # its own session every 250 ms; this one has no window to do it, and
+        # an unticked session never retries, never times out and never gives
+        # up on a dead peer.
+        t = getattr(self, "_web_term", None)
+        if t is not None:
+            t.tick()
         self.after(100, self._poll_engine)
 
     # ── Save Logs (v0.8.8) ──────────────────────────────────────────
@@ -5536,6 +8216,7 @@ class App(tk.Tk):
             f"Callsign:     {v('call_var')}",
             f"Target:       {v('target_var')}",
             f"Mode:         {v('mode_var')}",
+            f"Modem:        {App._vara_report_line(self)}",
             f"Modulation:   {v('modulation_var')}",
             f"DCD mode:     {v('dcd_mode_var')}",
             f"Audio buffer: {App._buffer_summary(self)}"
@@ -5551,6 +8232,7 @@ class App(tk.Tk):
             f"Bit ordering: {App._scatter_summary(self)}",
             f"Gateway:      {'on (one set of levels for callers)' if App._is_gateway(self) else 'off'}"
             + f"   saved levels for: {', '.join(t[0] for t in getattr(self, 'targets', []) if len(t) > 2 and t[2]) or 'no stations yet'}",
+            f"Auto level:   {App._level_summary(self)}",
             f"Digipeater:   {'on' if v('digi_var') in (True, 'True', 1, '1') else 'off'}"
             + (f"   alias: {v('digi_alias_var')}" if v('digi_alias_var') not in ('', None, '?') else ""),
             f"Input device:  {v('in_dev_var')}",
@@ -5975,8 +8657,31 @@ class App(tk.Tk):
             pass
         if self.bridge:
             self.bridge.stop()
+        if getattr(self, "vara", None) is not None:             # v0.9.194
+            try:
+                self._stop_vara(quiet=True)
+            except Exception:
+                pass
+        try:                                                    # v0.9.243
+            k = getattr(self, "_own_vrf", None)
+            if k is not None:
+                k.stop()
+        except Exception:
+            pass
+        stuck = [c for c, _ in (getattr(self, "_stuck_ptts", None) or [])]
         if self.engine:
+            stuck.append(getattr(self.engine, "ptt", None))
             self.engine.stop()
+        # v0.9.193: one last try for any release that had failed -- nothing
+        # is left to retry it once the program has gone.
+        for c in stuck:
+            if c is not None and getattr(c, "release_failed", False):
+                try:
+                    if not c.ensure_released():
+                        print("WARNING: SARA FM is closing with a PTT release that failed -- "
+                              "the radio may still be transmitting. Unplug the RA-Board.")
+                except Exception:
+                    pass
         super().destroy()
 
 
@@ -6156,6 +8861,7 @@ def main():
     web_port = _arg_value("--web", str(web_ui.DEFAULT_PORT))
     if headless and web_port is None:
         web_port = str(web_ui.DEFAULT_PORT)
+    minimize_own_console()                               # v0.9.202
     try:
         app = App()
         _app_ref.append(app)
@@ -6175,8 +8881,11 @@ def main():
         # needed; --no-autostart leaves it stopped, for testing)
         if "--no-autostart" not in sys.argv:
             app._autorun = True
+            app.after(200, app._sweep_orphans)          # v0.9.199: an old VerityRF left running
             app.after(500, app._auto_start)
             app.after(20000, app._check_update)        # v0.9.96: quietly, once per start      # quick: Winlink Express connects right after launching it
+        if "--setup-gateway" in sys.argv:              # v0.9.216: the installer's last page, for a gateway
+            app.after(1500, app._verityrf_setup)
         app.mainloop()
     except Exception:
         # If it fails to start on a remote gateway, leave the error where a

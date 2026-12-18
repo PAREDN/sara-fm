@@ -30,13 +30,16 @@ class PingWindow(tk.Toplevel):
     BOX_W, BOX_H = 196, 36
 
     def __init__(self, master, on_ping=None, on_autotune=None, target_var=None, on_target=None,
-                 rx_var=None, tx_var=None, loc_var=None, prof_var=None, on_save=None, on_remove=None):
+                 rx_var=None, tx_var=None, loc_var=None, prof_var=None, on_save=None, on_remove=None,
+                 on_vara_ping=None, on_vara_tune=None):
         super().__init__(master)
         self.title("SARA FM Ping")
         self.resizable(False, False)
         self._on_ping = on_ping
         self._on_autotune = on_autotune
         self._on_target = on_target
+        self._on_vara_ping = on_vara_ping
+        self._on_vara_tune = on_vara_tune
 
         top = ttk.Frame(self, padding=(10, 8, 10, 0))
         top.pack(fill="x")
@@ -57,6 +60,16 @@ class PingWindow(tk.Toplevel):
         self.autotune_btn.pack(side="right", padx=6)
         self.ping_btn = ttk.Button(top, text="Ping", command=self._ping)
         self.ping_btn.pack(side="right")
+        # v0.9.203: a link test on VARA FM (VerityRF), same radio and sound card
+        self.vara_ping_btn = None
+        if on_vara_ping is not None:
+            self.vara_ping_btn = ttk.Button(top, text="VARA Ping", command=self._vara_ping)
+            self.vara_ping_btn.pack(side="right", padx=(0, 6))
+        # v0.9.212: VARA Auto-Tune -- the drive level the far station hears best
+        self.vara_tune_btn = None
+        if on_vara_tune is not None:
+            self.vara_tune_btn = ttk.Button(top, text="VARA Tune", command=self._vara_tune)
+            self.vara_tune_btn.pack(side="right", padx=(0, 6))
 
         # v0.9.95: the station list is kept here -- Location, Save (callsign,
         # location and the levels now on the sliders), Remove
@@ -109,9 +122,15 @@ class PingWindow(tk.Toplevel):
 
         self.status_var = tk.StringVar(value="")
         ttk.Label(self, textvariable=self.status_var, font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=12)
-        self.advice = tk.Text(self, height=4, width=100, wrap="word", relief="flat",
+        # v0.9.213: scrolls -- VARA Tune lists every drive level tried (K6IRF: only 4 showed)
+        adv = ttk.Frame(self)
+        adv.pack(padx=10, pady=(2, 10), fill="x")
+        self.advice = tk.Text(adv, height=5, width=100, wrap="word", relief="flat",
                               bg=self.cget("bg"), font=("TkDefaultFont", 9))
-        self.advice.pack(padx=10, pady=(2, 10), fill="x")
+        sb = ttk.Scrollbar(adv, orient="vertical", command=self.advice.yview)
+        self.advice.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.advice.pack(side="left", fill="x", expand=True)
         self.advice.configure(state="disabled")
 
         self._local = "-"
@@ -122,6 +141,14 @@ class PingWindow(tk.Toplevel):
     def _ping(self):
         if self._on_ping:
             self._on_ping()
+
+    def _vara_ping(self):
+        if self._on_vara_ping:
+            self._on_vara_ping()
+
+    def _vara_tune(self):
+        if self._on_vara_tune:
+            self._on_vara_tune()
 
     def _autotune(self):
         if self._on_autotune:
@@ -176,6 +203,52 @@ class PingWindow(tk.Toplevel):
                             (f"  --  round trip {rtt_s:.1f} s" if rtt_s is not None else ""))
         self._draw(link="ok")
 
+    # ── v0.9.206: VARA Ping (a short VARA FM connection through VerityRF) ──
+    def set_vara_pinging(self, local: str, remote: str):
+        self._no_report = None
+        self._you = self._they = None
+        self._car = (None, None)
+        self._local, self._remote = local or "-", remote or "-"
+        self.status_var.set(f"VARA Ping: calling {self._remote} on VARA FM...")
+        self.set_advice([])
+        self._draw(link="active")
+
+    def set_vara_result(self, r: dict, level_db=None):
+        """r: vara_ping's result. VARA reports only how you hear them; the
+        far station's S/N of you is not given to the program."""
+        if not r.get("ok"):
+            self.status_var.set(f"VARA Ping: {r.get('error') or 'failed'}.")
+            self._draw(link="failed")
+            self.set_advice([f"No VARA FM answer from {self._remote}: same frequency? its VARA FM (or "
+                             f"VerityRF) running and listening? Try again, or check your levels with Ping."])
+            return
+        if r.get("method") == "ping":
+            # v0.9.210: a real VARA FM ping (VerityRF's PAREDN build): both directions
+            self._no_report = None
+            self._you = (r.get("snr"), r.get("vu"))
+            self._they = (r.get("their_snr"), r.get("their_vu")) if r.get("their_snr") is not None else None
+            self._car = (None, None)
+            self.status_var.set(f"VARA FM ping: reply from {self._remote}")
+            self._draw(link="ok")
+            low = [x for x in (r.get("snr"), r.get("their_snr")) if x is not None and x < 10]
+            self.set_advice([f"S/N {min(low):+.0f} dB is low for VARA FM -- expect the lowest speed levels. "
+                             f"Antenna, power, or a better-placed gateway help most."] if low else [])
+            return
+        self._no_report = "(VARA does not report this)"
+        self._you = (r.get("snr"), level_db)
+        self._they = None
+        self._car = (None, None)
+        lvl = f", level {r['level']} ({r['bps']} bps)" if r.get("level") else ""
+        bw = f" {str(r['bw']).lower()}" if r.get("bw") else ""
+        self.status_var.set(f"VARA FM{bw}: {self._remote} answered in {r['connect_s']:.1f} s{lvl}")
+        self._draw(link="ok")
+        tips = []
+        snr = r.get("snr")
+        if snr is not None and snr < 10:
+            tips.append(f"S/N {snr:+.0f} dB is low for VARA FM -- expect the lowest speed levels. Antenna, "
+                        f"power, or a better-placed gateway help most.")
+        self.set_advice(tips)
+
     def set_advice(self, lines: list[str]):
         self.advice.configure(state="normal")
         self.advice.delete("1.0", "end")
@@ -210,7 +283,8 @@ class PingWindow(tk.Toplevel):
                   tuning.raw_input_colors(they[1] if they else None))
         self._box(rx0, 195, *self._fmt_car(car[1] if they else None), tuning.carrier_colors(car[1] if they else None))
         if you is not None and they is None:
-            c.create_text(rx0 + self.BOX_W / 2, 245, text="(no report: older SARA-PP)",
+            c.create_text(rx0 + self.BOX_W / 2, 245,
+                          text=getattr(self, "_no_report", None) or "(no report: older SARA-PP)",
                           font=("TkDefaultFont", 8), fill="#666")
 
     @staticmethod

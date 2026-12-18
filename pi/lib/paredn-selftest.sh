@@ -323,8 +323,33 @@ st_check_mail() {
                 "Mail Mgmt > Users: add $call with BBS, Permit Email, RMS Express User, Poll RMS"
     fi
 
+    # 0.9.184, field (DW1IRF Pi): this said "email has no way out" on a station
+    # whose RMS entry held a six-gateway chain and was dialling DV1UK-10 at
+    # that moment. TOCalls = "RMS" says an entry carries mail bound for email,
+    # and THREE entries claimed it: DU3FS, RMS, and *4I1JKA. The two decoys
+    # were gateways that had acquired partner entries of their own, each
+    # inheriting TOCalls with no script. DU3FS sits first in the file, so the
+    # old "first match within six lines" read the decoy and never reached the
+    # real entry.
+    #
+    # The entry NAMED RMS is the one that matters, wherever it sits and
+    # whatever else claims the same TOCalls. Read it by name.
+    #
+    # (The decoys are still worth removing -- an entry that claims email and
+    # cannot dial will hold mail for ever if LinBPQ ever picks it -- but that
+    # is a warning below, not a reason to call a working station broken.)
+    _rms_entry_script() {
+        awk '
+          /^[[:space:]]*\*?[A-Za-z0-9][A-Za-z0-9._-]*[[:space:]]*:[[:space:]]*$/ {
+              n=$0; sub(/^[[:space:]]*\*?/,"",n); sub(/[[:space:]]*:[[:space:]]*$/,"",n);
+              cur=toupper(n); next }
+          cur=="RMS" && /ConnectScript[[:space:]]*=/ {
+              s=$0; sub(/.*ConnectScript[[:space:]]*=[[:space:]]*"/,"",s);
+              sub(/"[[:space:]]*;[[:space:]]*$/,"",s); print s; exit }
+        ' "$1" 2>/dev/null
+    }
     if grep -q 'TOCalls *= *"RMS"' "$lm" 2>/dev/null; then
-        if grep -A6 'TOCalls *= *"RMS"' "$lm" 2>/dev/null | grep -q 'ConnectScript *= *""'; then
+        if [ -z "$(_rms_entry_script "$lm")" ]; then
             st_fail "the RMS forwarding entry has no connect script -- email has no way out" \
                     "Mail Mgmt > Forwarding > RMS: add C 1 <gateway>"
         else
@@ -334,9 +359,15 @@ st_check_mail() {
             # only fail -- and last in the script, it is the one the cycle
             # ends on. The same goes for a gateway written without its SSID.
             local _rms_script _bad
-            _rms_script="$(grep -A6 'TOCalls *= *"RMS"' "$lm" 2>/dev/null |
-                           sed -n 's/.*ConnectScript *= *"\(.*\)";.*/\1/p')"
-            _bad="$(printf '%s' "$_rms_script" | tr '\\r\\n' '\n\n' |
+            # 0.9.184: read by entry name, as above -- and split on "|" too.
+            # A config this script generates separates the lines with \r\n,
+            # but one BPQ32 has saved itself uses "|", and DW1IRF's did:
+            # "C 1 DV1UK-10|ELSE|PAUSE 5|C 1 DX1FLR-10|...". Splitting on
+            # \r\n alone leaves that as a single line, so only the FIRST
+            # gateway was ever checked and a bad call later in the chain --
+            # the exact thing this test exists to catch -- went unseen.
+            _rms_script="$(_rms_entry_script "$lm")"
+            _bad="$(printf '%s' "$_rms_script" | tr '|' '\n' | tr '\\r\\n' '\n\n' |
                     sed -n 's/^[[:space:]]*C[[:space:]]\{1,\}[0-9]\{1,\}[[:space:]]\{1,\}\([A-Z0-9-]*\).*/\1/p' |
                     grep -vE '^[A-Z0-9]+-[0-9]+$' | tr '\n' ' ')"
             if [ -n "$(printf '%s' "$_bad" | tr -d ' ')" ]; then

@@ -3212,6 +3212,63 @@ def test_dcd_ignores_steady_tone():
         audio_io.time = real_time
 
 
+def test_dcd_quiet_whine_below_stations():
+    """v0.9.240, field (DX1FLR, 0.9.239, 'SARA-PP signals only'): a whine near
+    1 kHz wavering around -50 dBFS kept DCD yellow all night and never got
+    marked foreign (it kept dropping out), and a session failed while
+    DX1FLR waited 27 s for "clear". Its callers arrived at -8..-22 dBFS."""
+    SR = ofdm.SAMPLE_RATE
+    rng = np.random.RandomState(9)
+    clock = [5000.0]
+
+    class _T:
+        @staticmethod
+        def time():
+            return clock[0]
+    real_time = audio_io.time
+    audio_io.time = _T
+    try:
+        def feed(e, y):
+            pcm = (np.clip(y, -1, 1) * 32767).astype(np.int16)
+            out = []
+            for i in range(0, len(pcm) - 1023, 1024):
+                clock[0] += 1024 / SR
+                e._rx_callback(pcm[i:i + 1024].tobytes(), 1024, None, 0)
+                while not e.frame_queue.empty():
+                    e.frame_queue.get()
+                out.append(e.is_channel_busy())
+            return out
+
+        def wavering(sec, db_hi, db_lo, period=1.2):
+            n = np.arange(int(sec * SR))
+            env_db = np.where((n // int(period * SR / 2)) % 2 == 0, db_hi, db_lo)
+            return (10 ** (env_db / 20) * np.sqrt(2) * np.sin(2 * np.pi * 1030.0 * n / SR)
+                    + 10 ** (-72 / 20) * rng.randn(len(n)))
+
+        e = _os_engine()
+        e.dcd_mode = "sara"
+        for lv in (-9, -13, -22, -19):                 # DX1FLR's callers, heard recently
+            e._sig_levels.append((clock[0], lv))
+        b = feed(e, wavering(30, -49, -52))
+        check(f"stations heard at -9..-22 dBFS: a whine wavering at -49..-52 never holds DCD "
+              f"(busy {100 * sum(b) / len(b):.0f}% of 30 s)", sum(b) == 0)
+        tone = audio_io.fill_tone(3 * SR, 0.8)
+        tone = tone / np.sqrt(np.mean(tone ** 2)) * 10 ** (-14 / 20)
+        tb = feed(e, tone)[4:]
+        check(f"...while a real fill tone at -14 dBFS still reads busy ({100 * sum(tb) / len(tb):.0f}%)",
+              sum(tb) / len(tb) >= 0.95)
+
+        e = _os_engine()                                # no station heard yet
+        e.dcd_mode = "sara"
+        b = feed(e, wavering(40, -40, -60, period=1.0))
+        late = b[int((audio_io.FILL_STEADY_S + 4) * SR / 1024):]
+        check(f"no stations heard yet, a whine at -40 that drops out every 0.5 s: marked foreign "
+              f"anyway (busy {100 * sum(late) / max(1, len(late)):.0f}% after {audio_io.FILL_STEADY_S + 4:.0f} s)",
+              sum(late) == 0 and getattr(e, "steady_tone_count", 0) >= 1)
+    finally:
+        audio_io.time = real_time
+
+
 def test_dcd_holds_through_missed_header():
     """
     v0.9.27, field (v0.9.26, DX1CW -> DW1IRF, BPSK): DW1IRF ('SARA-PP
@@ -4144,6 +4201,390 @@ def test_ptt_watchdog_gui():
     check("watchdog warns while release fails, then logs the release",
           len(logs) == 2 and "stuck transmitting" in logs[0] and "PTT released" in logs[1], str(logs))
 
+# ── v0.9.193: a PTT release that failed is never abandoned ─────────────
+def test_follow_renumbered():
+    """Field (DW1IRF, 0.9.188): the RA-Board dropped off USB and came back
+    under a new name ("7- USB Audio Device" -> "3-"), and every release for
+    seven minutes failed "not present on USB" while the radio stayed keyed.
+    A board is followed to its new path only when nothing else explains the
+    change -- a two-board gateway's other board is VARA FM's radio."""
+    import ptt as _ptt
+    f = _ptt.follow_renumbered
+    check("a board still at its path stays there", f(b"A", {b"A", b"B"}, [b"A", b"B"]) == b"A")
+    check("the only board, renumbered: followed", f(b"A", {b"A"}, [b"C"]) == b"C")
+    check("two boards, ours renumbered, the other unchanged: ours followed",
+          f(b"A", {b"A", b"B"}, [b"B", b"C"]) == b"C")
+    check("two boards BOTH renumbered: can't tell which is ours -- not guessed",
+          f(b"A", {b"A", b"B"}, [b"C", b"D"]) is None)
+    check("ours gone and nothing new: None (unplugged)", f(b"A", {b"A", b"B"}, [b"B"]) is None)
+    check("ours and the other gone, one new board: None (it could be either)",
+          f(b"A", {b"A", b"B"}, [b"C"]) is None)
+    check("a new board appearing while ours is still there changes nothing",
+          f(b"A", {b"A"}, [b"A", b"C"]) == b"A")
+
+
+def test_cm108_close_uses_learned_length():
+    """close() wrote a fixed 8-byte release -- refused by the libusb-backed
+    interfaces on the Pis -- and the refusal skipped closing the handle."""
+    import ptt as _ptt
+
+    class Dev:
+        def __init__(self, takes):
+            self.takes, self.wrote, self.closed = takes, [], False
+        def write(self, data):
+            if len(data) != self.takes:
+                raise OSError("stall")
+            self.wrote.append(bytes(data))
+            return len(data)
+        def set_nonblocking(self, n): pass
+        def close(self): self.closed = True
+
+    pin = _ptt.CM108_GPIO_PIN
+    for learned in (5, None):
+        p = _ptt.CM108PTT.__new__(_ptt.CM108PTT)
+        p._path = p._opened_path = b"1-1.4:1.3"
+        p._gpio_pin, p._keyed, p._report_len = pin, True, learned
+        dev = p._dev = Dev(5)
+        p.close()
+        check(f"close() on a 5-byte interface ({'length learned' if learned else 'length not yet learned'}) "
+              f"sends a 5-byte release and closes the handle",
+              dev.wrote == [bytes([0, 0, 0, pin, 0])] and dev.closed and p._dev is None, str(dev.wrote))
+
+
+def test_ptt_follows_renumbered_board():
+    """The DW1IRF log replayed: keyed, the board vanishes, comes back under a
+    new name -- the watchdog's retry now reaches it."""
+    import ptt as _ptt
+    from unittest.mock import patch
+    fake = _FakeHid()                          # boards A and B present
+    c, restore = _cm108_with_fake(fake, path=b"A")
+    try:
+        _ptt.take_ptt_notes()
+        ctl = _ptt.PTTController(method=_ptt.PTT_CM108)
+        ctl._cm108 = c
+        with patch("time.sleep"):
+            ctl.ptt_on()
+            fake.present[b"A"] = False          # USB reset: A gone
+            c._dev = None
+            raised = False
+            try:
+                ctl.ptt_off()
+            except Exception:
+                raised = True
+            check("while the board is off USB, the release fails and is remembered",
+                  raised and ctl.release_failed and ctl.ensure_released() is False)
+            fake.present[b"C"] = True           # back, renumbered; B never moved
+            fake.opened.clear()
+            ok = ctl.ensure_released()
+        last = fake.log[-1]
+        check("once it is back under a new name, the retry releases it there",
+              ok and not ctl.release_failed and last[0] == b"C" and last[1][2] == 0x00, str(last))
+        check("...without ever opening the other board (VARA FM's radio)", b"B" not in fake.opened,
+              str(fake.opened))
+        notes = _ptt.take_ptt_notes()
+        check("...and the log says the board was followed",
+              any("new name" in n for n in notes), str(notes))
+
+        # both boards renumbered at once: refuse to guess
+        fake2 = _FakeHid()
+        sys.modules["hid"] = fake2
+        _ptt._find_cm108_devices = lambda: [(f"RA-{p.decode()}", p) for p, okk in fake2.present.items() if okk]
+        c2 = _ptt.CM108PTT(path=b"A")
+        c2.open()
+        fake2.present = {b"C": True, b"D": True}
+        fake2.opened.clear()
+        c2._dev = None
+        err = ""
+        with patch("time.sleep"):
+            try:
+                c2.ptt_off()
+            except Exception as e:
+                err = str(e)
+        check("both boards renumbered at once: no guess, nothing opened, and the error says why",
+              not fake2.opened and "told apart" in err, err)
+    finally:
+        restore()
+        sys.modules.pop("hid", None)
+
+
+def test_ptt_close_keeps_stuck_release():
+    """Field (DW3IRF, DW1IRF): "the TX is red and would stay red even if I
+    Stopped the app." A controller closed after a failed release could
+    never be retried."""
+    import ptt as _ptt
+    from unittest.mock import patch
+    fake = _FakeHid()
+    c, restore = _cm108_with_fake(fake)
+    try:
+        ctl = _ptt.PTTController(method=_ptt.PTT_CM108)
+        ctl._cm108 = c
+        with patch("time.sleep"):
+            ctl.ptt_on()
+            fake.fail_forever = True
+            ctl.close()                          # Stop, with the release failing
+            check("Stop with a failing release: still marked stuck, the board kept for retries",
+                  ctl.release_failed and ctl._cm108 is c)
+            fake.fail_forever = False
+            ok = ctl.ensure_released()
+        check("...and a later retry releases the radio",
+              ok and not ctl.release_failed and fake.log[-1][1][2] == 0x00)
+
+        ctl2 = _ptt.PTTController(method=_ptt.PTT_CM108)
+        ctl2._cm108 = c
+        ctl2.close()
+        check("a normal Stop still lets go of the board", ctl2._cm108 is None and not ctl2.release_failed)
+    finally:
+        restore()
+        sys.modules.pop("hid", None)
+
+
+def _fake_serial_module():
+    import types
+    mod = types.ModuleType("serial")
+    mod.events, mod.fail = [], False
+
+    class Serial:
+        def __init__(self, port=None, baudrate=9600, timeout=None):
+            self.port, self.baudrate, self.timeout = port, baudrate, timeout
+            self._rts = self._dtr = None
+            self.is_open = False
+            if port is not None:
+                self.open()
+
+        def open(self):
+            self.is_open = True
+            mod.events.append(("open", self.port, self._rts, self._dtr))
+
+        def close(self):
+            self.is_open = False
+            mod.events.append(("close", self.port))
+
+        def _set(self, name, v):
+            if mod.fail and self.is_open and v is False:
+                raise OSError("device not functioning")
+            setattr(self, "_" + name, v)
+            if self.is_open:
+                mod.events.append((name, v))
+
+        rts = property(lambda self: self._rts, lambda self, v: self._set("rts", v))
+        dtr = property(lambda self: self._dtr, lambda self, v: self._set("dtr", v))
+
+        def write(self, b):
+            if mod.fail:
+                raise OSError("device not functioning")
+            mod.events.append(("write", bytes(b)))
+
+        def flush(self):
+            pass
+    mod.Serial = Serial
+    return mod
+
+
+def test_serial_ptt_stuck_after_close():
+    """A COM port is exclusive on Windows, so a stuck serial PTT can't hold
+    its port open for retries (the restarted modem couldn't open it). It
+    closes, and a retry reopens it just to release -- lines low BEFORE the
+    port opens, so the retry itself never keys the radio."""
+    import ptt as _ptt
+    mod = _fake_serial_module()
+    saved = sys.modules.get("serial")
+    sys.modules["serial"] = mod
+    try:
+        ctl = _ptt.PTTController(method=_ptt.PTT_RTS, port="COM8")
+        ctl.open()
+        ctl.ptt_on()
+        mod.fail = True
+        ctl.close()
+        check("RTS PTT, release failing at Stop: the port is closed anyway (exclusive on Windows), "
+              "and the release is still owed", ctl._serial is None and ctl.release_failed
+              and mod.events[-1] == ("close", "COM8"), str(mod.events[-3:]))
+        check("...a retry while the port is still broken fails honestly", ctl.ensure_released() is False)
+        mod.fail = False
+        mod.events.clear()
+        ok = ctl.ensure_released()
+        check("...a retry that works reopens it with RTS already low, drops RTS, and closes it",
+              ok and not ctl.release_failed and mod.events[0] == ("open", "COM8", False, False)
+              and ("rts", False) in mod.events and mod.events[-1] == ("close", "COM8"), str(mod.events))
+    finally:
+        if saved is not None:
+            sys.modules["serial"] = saved
+        else:
+            sys.modules.pop("serial", None)
+
+
+def test_force_release():
+    import ptt as _ptt
+    mod = _fake_serial_module()
+    saved = sys.modules.get("serial")
+    sys.modules["serial"] = mod
+    try:
+        ctl = _ptt.PTTController(method=_ptt.PTT_CIV, port="COM9", civ_address=0x88)
+        ctl.open()
+        mod.events.clear()
+        check("force_release on an idle controller sends the release",
+              ctl.force_release() and mod.events == [("write", _ptt.civ_frame(0x88, False))], str(mod.events))
+        ctl.ptt_on()
+        mod.events.clear()
+        check("...but never while it is transmitting", ctl.force_release() is False and not mod.events)
+        ctl.ptt_off()
+        with ctl._lock:
+            check("...nor while a key-up holds its lock", ctl.force_release() is False)
+        check("VOX has nothing to release", _ptt.PTTController().force_release() is False)
+    finally:
+        if saved is not None:
+            sys.modules["serial"] = saved
+        else:
+            sys.modules.pop("serial", None)
+
+
+class _StuckCtl:
+    def __init__(self, dev=("CM108", b"A", 4)):
+        self.release_failed, self.dev, self.ok, self.tries = True, dev, False, 0
+    def device_id(self):
+        return self.dev
+    def ensure_released(self):
+        self.tries += 1
+        if self.ok:
+            self.release_failed = False
+        return self.ok
+
+
+def test_ptt_watchdog_after_stop():
+    import types
+    import threading as _th
+    import sara_pingpong as sp
+    logs = []
+    orphan = _StuckCtl()
+    a = types.SimpleNamespace(engine=None, _stuck_ptts=[(orphan, "the stopped modem's PTT")],
+                              _log=logs.append, PTT_WATCHDOG_EVERY_S=0.0, PTT_WARN_EVERY_S=0.0)
+    sp.App._ptt_watchdog(a)
+    orphan.ok = True
+    sp.App._ptt_watchdog(a)
+    check("with SARA FM stopped, a failed release is still retried and warned about, then cleared",
+          len(logs) == 2 and "stuck transmitting" in logs[0] and "stopped modem" in logs[0]
+          and "PTT released" in logs[1] and a._stuck_ptts == [], str(logs))
+
+    # the restarted modem holds the same radio: release through IT, never a second handle
+    logs.clear()
+    orphan = _StuckCtl()
+    lock = _th.Lock()
+    calls = []
+    eng_ptt = types.SimpleNamespace(release_failed=False, device_id=lambda: ("CM108", b"A", 4),
+                                    force_release=lambda: calls.append(1) or True)
+    a = types.SimpleNamespace(engine=types.SimpleNamespace(ptt=eng_ptt, _tx_lock=lock),
+                              _stuck_ptts=[(orphan, "the PTT test")], _log=logs.append,
+                              PTT_WATCHDOG_EVERY_S=0.0, PTT_WARN_EVERY_S=0.0)
+    with lock:
+        sp.App._ptt_watchdog(a)
+    check("same radio as the running modem, mid-transmission: nothing is touched",
+          not calls and orphan.tries == 0 and a._stuck_ptts)
+    sp.App._ptt_watchdog(a)
+    check("...once idle, the release goes through the running modem, not a second handle",
+          calls == [1] and orphan.tries == 0 and a._stuck_ptts == []
+          and "through the running modem" in logs[-1], str(logs))
+
+
+def test_disconnect_adopts_stuck_ptt():
+    import types
+    import sara_pingpong as sp
+    logs = []
+    p = _StuckCtl()
+    a = types.SimpleNamespace(autotune=None, bridge=None, _log=logs.append,
+                              engine=types.SimpleNamespace(ptt=p, stop=lambda: None),
+                              status_var=types.SimpleNamespace(set=lambda v: None),
+                              connect_btn=types.SimpleNamespace(configure=lambda **k: None),
+                              _update_mode_controls=lambda: None)
+    a._adopt_stuck_ptt = types.MethodType(sp.App._adopt_stuck_ptt, a)
+    sp.App._disconnect(a)
+    check("Stop with a failed release: the PTT is kept for retries and the log says so",
+          a.engine is None and a._stuck_ptts == [(p, "the stopped modem's PTT")]
+          and any("may still be transmitting" in l for l in logs), str(logs))
+    p2 = _StuckCtl()
+    p2.release_failed = False
+    b = types.SimpleNamespace(autotune=None, bridge=None, _log=logs.append,
+                              engine=types.SimpleNamespace(ptt=p2, stop=lambda: None),
+                              status_var=types.SimpleNamespace(set=lambda v: None),
+                              connect_btn=types.SimpleNamespace(configure=lambda **k: None),
+                              _update_mode_controls=lambda: None)
+    b._adopt_stuck_ptt = types.MethodType(sp.App._adopt_stuck_ptt, b)
+    sp.App._disconnect(b)
+    check("a clean Stop keeps nothing", not getattr(b, "_stuck_ptts", []))
+
+
+def test_tx_lamp_honest():
+    """A failed release used to put the TX lamp OUT, and after Stop the lamp
+    froze -- dark or lit, it said nothing about the radio."""
+    import types
+    import sara_pingpong as sp
+    lamp = []
+    a = types.SimpleNamespace(engine=None, _stuck_ptts=[(_StuckCtl(), "x")], web=None,
+                              tx_lamp=types.SimpleNamespace(set=lamp.append),
+                              rx_lamp=types.SimpleNamespace(set=lambda v: None))
+    a._ptt_stuck_anywhere = types.MethodType(sp.App._ptt_stuck_anywhere, a)
+    sp.App._update_lamps(a)
+    check("stopped, with a release owed: the TX lamp is lit", lamp == [True], str(lamp))
+    a._stuck_ptts = []
+    a.engine = types.SimpleNamespace(_ptt_keyed=False, ptt=types.SimpleNamespace(release_failed=True),
+                                     receiver=types.SimpleNamespace(receiving_frame=lambda: False))
+    sp.App._update_lamps(a)
+    check("running, key-down done but its release failed: still lit", lamp[-1] is True)
+    a.engine.ptt.release_failed = False
+    sp.App._update_lamps(a)
+    check("released: dark", lamp[-1] is False)
+
+
+def test_ptt_test_button_renumbered_and_stuck():
+    """Test PTT used the RA-Board list from the last Detect, and dropped its
+    own controller even when the release failed."""
+    import types
+    import sara_pingpong as sp
+    from unittest.mock import patch
+    logs, adopted, made = [], [], []
+
+    class FC:
+        def __init__(self, method, **kw):
+            self.kw, self.release_failed = kw, False
+            made.append(self)
+        def open(self): pass
+        def ptt_on(self): pass
+        def ptt_off(self):
+            self.release_failed = True
+            raise RuntimeError("CM108 PTT OFF failed after 3 tries")
+        def close(self): pass
+
+    def app(cached):
+        a = types.SimpleNamespace(
+            ptt_var=types.SimpleNamespace(get=lambda: sp.PTT_CM108), engine=None,
+            _ra_boards=list(cached), ra_board_combo=types.SimpleNamespace(current=lambda: 0),
+            gpio_pin_var=types.SimpleNamespace(get=lambda: "GPIO3 (0x04)"),
+            _log=logs.append, after=lambda ms, fn: fn(), _report_slow_hid=lambda: None,
+            _refresh_ra_boards=lambda: logs.append("<re-detect>"))
+        a._report_error = lambda what, e: logs.append(f"{what}: {e}")
+        a._adopt_stuck_ptt = lambda c, label: adopted.append((c, label))
+        return a
+
+    class SyncThread:
+        def __init__(self, target, daemon=None): self.t = target
+        def start(self): self.t()
+
+    with patch.object(sp, "PTTController", FC), patch.object(sp.threading, "Thread", SyncThread), \
+            patch.object(sp.time, "sleep", lambda s: None), \
+            patch.object(sp, "enumerate_ra_boards", lambda: [("RA-Board-1", b"C", "CM108")]):
+        sp.App._test_ptt(app([("RA-Board-1", b"A", "CM108")]))
+    check("Test PTT after the interface was renumbered: it tests the board at its new path",
+          made and made[0].kw.get("ra_board_path") == b"C" and any("new name" in l for l in logs), str(logs))
+    check("...and when the release fails, the controller is handed over for retries, not dropped",
+          adopted and adopted[0][0] is made[0], str(adopted))
+
+    made.clear(); logs.clear()
+    with patch.object(sp, "PTTController", FC), patch.object(sp.threading, "Thread", SyncThread), \
+            patch.object(sp, "enumerate_ra_boards",
+                         lambda: [("RA-Board-1", b"C", "CM108"), ("RA-Board-2", b"D", "CM108")]):
+        sp.App._test_ptt(app([("RA-Board-1", b"A", "CM108"), ("RA-Board-2", b"B", "CM108")]))
+    check("both boards renumbered: no test on a guessed board -- re-detect and ask",
+          not made and "<re-detect>" in logs and any("Pick the RA-Board again" in l for l in logs), str(logs))
+
+
 # ── v0.9.0: Phase 2 -- automatic speed selection, KISS ACKMODE ──────────
 def _ax25_iframe(dst, src, ns, info):
     def addr(call, last):
@@ -4187,8 +4628,12 @@ def test_digipeater():
           and la.digipeat(_ax25_frame(B, A, []), D) is None)
     fa = _ax25_frame(B, A, [("RELAY", False)])
     ra = la.digipeat(fa, D, aliases=["RELAY"])
-    check("an alias is answered and replaced by the real callsign",
-          ra is not None and la.path_str(ra) == "DW1IRF>DX1FLR-10 via DX1CW*")
+    check("an alias is answered, and stays in the path (v0.9.222: replaced, Winlink Express "
+          "rejected the answers)", ra is not None and la.path_str(ra) == "DW1IRF>DX1FLR-10 via RELAY*",
+          la.path_str(ra) if ra else "")
+    fr = _ax25_frame(A, B, [("RELAY", False)])
+    check("...and the reply via the same alias is repeated the same way: both ends see one path",
+          la.path_str(la.digipeat(fr, D, aliases=["RELAY"])) == "DX1FLR-10>DW1IRF via RELAY*")
     f2 = _ax25_frame(B, A, [(D, False), ("DX1PAR", False)])
     r2 = la.digipeat(f2, D)
     check("two digipeaters: after the first repeats, the second is the next hop",
@@ -5051,18 +5496,30 @@ def test_gauge_and_menus():
         check("...and summarised for the station report", "decoder 30% of one core" in app._cpu_summary())
         app.engine = None
 
-        # v0.9.36: gauge title line, no Ping/Pong mode, bridge always on
+        # v0.9.36 / v0.9.202: the gauge title goes in the title bar, next to the version
         app.gauge_title_var.set("DX1FLR-10  Winlink Gateway")
         app.update()
-        full_hidden = not app.gauge_title_lbl.winfo_ismapped()
+        in_bar = app.title().endswith("DX1FLR-10  Winlink Gateway") and ofdm.VERSION in app.title()
         app._apply_view("gauges"); app.update()
-        shown = app.gauge_title_lbl.winfo_ismapped() and app.gauge_title_lbl.cget("text") == "DX1FLR-10  Winlink Gateway"
+        in_bar_g = app.title().endswith("DX1FLR-10  Winlink Gateway")
         app.gauge_title_var.set(""); app.update()
-        gone = not app.gauge_title_lbl.winfo_ismapped()
+        gone = app.title() == f"SARA FM  ({ofdm.VERSION})"
         app.gauge_title_var.set("DX1FLR-10"); app._apply_view("full"); app.update()
-        check("gauge title shows above the gauges only in Gauges-only view, and only when set",
-              full_hidden and shown and gone and not app.gauge_title_lbl.winfo_ismapped())
+        check("gauge title shows in the title bar next to the version, in both views, and only when set",
+              in_bar and in_bar_g and gone, app.title())
         check("gauge title is saved with the settings", app._settings_dict().get("gauge_title") == "DX1FLR-10")
+        check("no 'TX anyway' under the lamps (v0.9.202)", not app.dcd_override_btn.winfo_ismapped())
+        # v0.9.202: Flex-style bars by default, classic needles on request, saved
+        flex0 = isinstance(app.speed_gauge, gauges.FlexMeter) and app.speed_gauge.winfo_reqheight() <= 80
+        sp.App._set_gauge_style(app, "classic"); app.update()
+        classic = (type(app.speed_gauge) is gauges.AnalogMeter and app._settings_dict().get("gauge_style") == "classic"
+                   and app.speed_gauge.winfo_ismapped() and app.lamps_frame.winfo_ismapped())
+        order = [w for w in app.gauge_row.pack_slaves()]
+        lamps_last = order and order[-1] is app.lamps_frame
+        sp.App._set_gauge_style(app, "flex"); app.update()
+        check("gauges: Flex-style bars (half height) by default; classic needles from View, saved; lamps stay "
+              "at the right", flex0 and classic and lamps_last and isinstance(app.speed_gauge, gauges.FlexMeter),
+              str((flex0, classic, lamps_last)))
 
         def texts(w):
             out = []
@@ -6077,8 +6534,15 @@ def test_tune_tx_protocol_and_choice():
           and m.report_snr_db == 30 and proto.is_pingpong(q))
     check("plain ping/pong unchanged (20 / 22 bytes)",
           len(proto.make_ping("A", "B", 1)) == 20 and len(proto.make_pong("A", "B", 1, 3, 4)) == 22)
+    # v0.9.188: the bit is DERIVED from the known set rather than written
+    # here. This check used 0x05 (carrier + 0x04) until 0x04 became
+    # PING_FLAG_VERSION, at which point it was asserting the opposite of what
+    # it meant. Deriving it means the next flag added cannot quietly invert
+    # this test the way the last one did.
+    _unknown_bit = ((~proto._PING_FLAGS) & 0xFF) & -((~proto._PING_FLAGS) & 0xFF)
     check("a 21-byte payload that isn't a flagged ping is not a ping",
-          not proto.is_pingpong(proto.make_ping("A", "B", 1) + b"\x05"))
+          not proto.is_pingpong(proto.make_ping("A", "B", 1)
+                                + bytes([proto.PING_FLAG_CARRIER | _unknown_bit])))
     import importlib
     App = importlib.import_module("sara_pingpong").App
     ch, means = App.txtune_choose({0.6: [9, 10], 0.42: [12, 12], 0.3: [14, 13], 0.21: [14, 14],
@@ -6218,8 +6682,15 @@ def test_tune_tx_protocol_and_choice():
     check("plain carrier ping unchanged (old stations still read it)",
           proto.make_ping("A", "B", 1, want_carrier=True)[-1] == proto.PING_FLAG_CARRIER
           and not proto.PingPongMessage.unpack(proto.make_ping("A", "B", 1, want_carrier=True)).ask_quieter)
+    # Derived, not written: 0x04 was an unknown bit when this was written and
+    # is PING_FLAG_VERSION since v0.9.188.
+    _ub = ((~proto._PING_FLAGS) & 0xFF) & -((~proto._PING_FLAGS) & 0xFF)
     check("an unknown flag bit is still not a ping",
-          not proto.is_pingpong(proto.make_ping("A", "B", 1) + b"\x04"))
+          not proto.is_pingpong(proto.make_ping("A", "B", 1) + bytes([_ub])))
+    check("...and every flag we DO know is accepted",
+          all(proto.is_pingpong(proto.make_ping("A", "B", 1) + bytes([b]))
+              for b in (proto.PING_FLAG_CARRIER, proto.PING_FLAG_QUIETER,
+                        proto.PING_FLAG_VERSION)))
     # responder halves its reply level per asking station, floor 5%
     r = _types.SimpleNamespace()
     l1 = App._on_quieter_request(r, "DW1IRF", 0.40)
@@ -7408,6 +7879,25 @@ def test_raspberry_pi_web_and_ptt():
               and st["running"] is False and "Pi GPIO" in st["options"]["ptt"])
         check("v0.9.82: phone page defaults to port 8090 (BPQ32 / LinBPQ use 8080) and offers a Mail button",
               web_ui.DEFAULT_PORT == 8090 and st.get("mail_port") == 3000 and b'id="mail"' in page)
+        # v0.9.186. Field (DW3IRF, on a phone): tapping Mail landed on a login
+        # screen rather than the webmail already signed in in another tab.
+        # Two causes, both here:
+        #   * the link pointed at "/" -- the chooser page, not the console, so
+        #     the operator had to pick "Operator" before even reaching mail
+        #   * no window name, so every tap could land in a fresh browsing
+        #     context. The webmail keeps who you are in sessionStorage, which
+        #     is per-tab by definition, so a fresh context means signing in
+        #     again however recently you signed in elsewhere
+        # A NAMED target is reused by the browser, so after the first sign-in
+        # Mail returns to that same live tab, still signed in -- and the radio
+        # page stays open behind it, which an operator mid-session wants.
+        # rel="noopener" must NOT be added here: it forces a new browsing
+        # context every time, which is exactly the behaviour being fixed.
+        check("v0.9.186: Mail opens the operator console, not the chooser page",
+              b"':'+s.mail_port+'/operator'" in page)
+        check("v0.9.186: Mail reuses one named tab, so it stays signed in",
+              b'id="mail" class="maillink" target="paredn-webmail"' in page
+              and b'rel="noopener"' not in page.split(b'id="mail"')[1][:120])
         r1 = post({"action": "set", "args": {"settings": {"callsign": "dw1irf", "tx_level_pct": "33",
                                                            "modulation": "Not a mode", "bogus": 1}}})
         r2 = post({"action": "target", "args": {"call": "dv1uk"}})
@@ -7434,6 +7924,11 @@ def test_raspberry_pi_web_and_ptt():
         # this on the Logs menu since v0.9.47, but a headless Pi has no menu.
         check("v0.9.127: the page offers to record what the station hears",
               b'id="b-record"' in page and "record" in web_ui.ACTIONS)
+        # v0.9.224: the Pi -- VARA Ping, VARA Tune and the VARA drive level from the phone
+        check("v0.9.224: the page has VARA Ping and VARA Tune, the drive level and the result line",
+              b'data-act="vara_ping"' in page and b'data-act="vara_tune"' in page and b"vara_drive" in page
+              and b'id="vara-result"' in page and {"vara_ping", "vara_tune"} <= web_ui.ACTIONS
+              and web_ui.SETTINGS.get("vara_drive") == ("vara_drive_var", "int"))
         try:
             urllib.request.urlopen(base + "/recording", timeout=5)
             missing = False
@@ -7642,6 +8137,9 @@ def test_runs_by_itself():
     app = sp.App()
     logs, shown, calls = [], [], []
     try:
+        # these are SARA's own start/restart rules; Auto (the v0.9.202 default)
+        # opens the VARA port first and starts SARA 1.5 s later -- test_vara_door.py
+        app.modem_mode_var.set(sp.vara_mode.MODE_SARA)
         app._log = lambda m: logs.append(m)
         app._save_settings = lambda: None
         app._show_dialog = lambda w: shown.append(w)
@@ -7935,9 +8433,10 @@ def test_vara_style_gui():
         check("Settings menu: SARA Setup and Devices -- nothing else (v0.9.94)",
               st_labels == ["SARA Setup...", "Devices..."], st_labels)
         vw = app.nametowidget(mb.entrycget(idx["View"], "menu"))
-        check("View menu: Full and Gauges only",
-              [vw.entrycget(i, "label") for i in range(vw.index("end") + 1)] ==
-              ["Full (gauges, buttons and log)", "Gauges only"])
+        check("View menu: Full and Gauges only, then the gauge style (v0.9.202)",
+              [vw.entrycget(i, "label") for i in range(vw.index("end") + 1) if vw.type(i) != "separator"] ==
+              ["Full (gauges, buttons and log)", "Gauges only", "Gauges: Flex-style bars",
+               "Gauges: classic needles"])
         check("Chat and Terminal on the menu bar open their windows directly",
               mb.type(idx["Chat"]) == "command" and mb.type(idx["Terminal"]) == "command")
         app._apply_view("gauges"); app.update()
@@ -8047,6 +8546,18 @@ def test_new_version_notice():
     check("a plain {version, url} file works too",
           U.read_answer({"version": "0.9.98", "url": "https://dx1prd.org/sara"}) == ("0.9.98", "https://dx1prd.org/sara"))
     check("drafts and pre-releases are ignored", U.read_answer({"tag_name": "v1.0", "prerelease": True}) is None)
+    # v0.9.234: dx1prd.org's latest.json is asked first, and gives the installer link
+    check("dx1prd.org is asked before GitHub", U.SOURCES[0].startswith("https://dx1prd.org/"), U.SOURCES)
+    a = U.read_answer({"version": "0.9.234", "url": "https://dx1prd.org/downloads/sara-fm/SARA-FM-Setup-0.9.234.exe",
+                       "notes": "VARA FM on the Pi"})
+    check("latest.json: the version, the installer link and the note are read",
+          a == ("0.9.234", "https://dx1prd.org/downloads/sara-fm/SARA-FM-Setup-0.9.234.exe")
+          and a.notes == "VARA FM on the Pi", (a, getattr(a, "notes", None)))
+    check("a link anywhere but dx1prd.org / github.com (or not https) opens the downloads page instead",
+          U.read_answer({"version": "1.0", "url": "https://evil.example/x.exe"})[1] == U.DOWNLOAD_PAGE
+          and U.read_answer({"version": "1.0", "url": "http://dx1prd.org/x.exe"})[1] == U.DOWNLOAD_PAGE
+          and U.read_answer({"version": "1.0", "url": "https://dx1prd.org.evil.example/x.exe"})[1] == U.DOWNLOAD_PAGE
+          and U.read_answer({"version": "1.0", "url": "https://www.dx1prd.org/x.exe"})[1] == "https://www.dx1prd.org/x.exe")
     check("no internet: nothing found, quietly", U.latest(sources=["https://fail.example"], opener=opener) is None)
     import sara_pingpong as sp
     app = sp.App()
@@ -8860,6 +9371,41 @@ def test_slow_pc_buffer_and_kiss_takeover():
         check("slow PC: setting saved and chosen at Start",
               normal == audio_io.RX_BUFFER_FRAMES and app._rx_buffer_frames() == audio_io.RX_BUFFER_FRAMES_LARGE
               and st.get("slow_pc_buffer") is True)
+
+        # 0.9.184, field (DW1IRF's Pi): the advice when input is being lost.
+        # The operator was told to tick Slow PC mode eight times while it was
+        # already on -- because the old test asked what the engine GOT, and a
+        # USB interface that refuses the larger buffer looks identical to a
+        # setting that was never switched on. Judge by what was ASKED for.
+        H = type(app)._buffer_hint
+        LARGE, SMALL = audio_io.RX_BUFFER_FRAMES_LARGE, audio_io.RX_BUFFER_FRAMES
+        check("audio advice: nothing to say when input is not being lost",
+              H(overruns=0, have_engine=True, asked=SMALL, got=SMALL, no_coded=False) == "")
+        check("audio advice: nothing to say before the engine exists",
+              H(overruns=1, have_engine=False, asked=SMALL, got=None, no_coded=False) == "")
+        off = H(overruns=1, have_engine=True, asked=SMALL, got=SMALL, no_coded=False)
+        check("audio advice: Slow PC mode off -- offer it",
+              "tick Settings > SARA Setup > 'Slow PC mode'" in off)
+        # The exact case from the Pi: asked 16384, the CM108 gave 2048.
+        capped = H(overruns=1, have_engine=True, asked=LARGE, got=2048, no_coded=False)
+        check("audio advice: asked for and refused -- say so, do not re-offer the tickbox",
+              "would not take a larger buffer" in capped
+              and "2048 samples (43 ms)" in capped
+              and "tick Settings > SARA Setup > 'Slow PC mode'" not in capped)
+        check("audio advice: ...and it points at the interface, which is the real cause",
+              "USB sound interface" in capped and "hub" in capped)
+        check("audio advice: ...and still offers No C modes while they are allowed",
+              "No C modes" in capped
+              and "No C modes" not in H(overruns=1, have_engine=True, asked=LARGE,
+                                        got=2048, no_coded=True))
+        on_ok = H(overruns=1, have_engine=True, asked=LARGE, got=LARGE, no_coded=False)
+        check("audio advice: large buffer granted -- the older wording still applies",
+              "already on" in on_ok and "No C modes" in on_ok)
+        check("audio advice: nothing left to suggest once No C modes is on too",
+              H(overruns=1, have_engine=True, asked=LARGE, got=LARGE, no_coded=True) == "")
+        check("audio advice: an engine with no buffer figure never re-offers the tickbox",
+              "tick Settings > SARA Setup > 'Slow PC mode'" not in
+              H(overruns=1, have_engine=True, asked=LARGE, got=None, no_coded=False))
         import gauges as _g
         app._apply_lite(True)
         for i in range(app.LITE_LOG_MAX + 50):
@@ -9097,6 +9643,812 @@ def test_web_buttons_show_the_press():
     check("and the phone's tap delay is removed", "touch-action:manipulation" in web_ui.PAGE)
 
 
+def test_test_ptt_does_not_fight_the_engine():
+    """v0.9.189, field (DU2UXH, Windows, SARA FM 0.9.183): "sinubukan ko lahat
+    ung option under PTT" -- every PTT option tried, none keyed, while the
+    same radio keyed fine under UZ7HO, VARA HF and VARA FM.
+
+    The cause was the Test PTT button. It opened its OWN PTT controller,
+    described in its docstring as "independent of Start/engine". But the
+    engine opens the PTT controller at start and holds it until stop, and a
+    COM port on Windows is EXCLUSIVE. So while SARA FM was running with RTS
+    or DTR, the test asked Windows for a port SARA FM itself already held and
+    was refused -- for every serial option, which is indistinguishable from
+    PTT being broken outright.
+
+    On Linux a second open of the same tty usually succeeds, nothing setting
+    TIOCEXCL, which is why the Raspberry Pi testing never showed it."""
+    import importlib, types as _types, threading, time as _t
+    App = importlib.import_module("sara_pingpong").App
+
+    src = open("sara_pingpong.py", encoding="utf-8").read()
+    body = "\n".join(l for l in src.splitlines() if not l.strip().startswith("#"))
+
+    # This started as "the old 'independent of Start/engine' claim is gone",
+    # and failed: the new docstring QUOTES that phrase while explaining why it
+    # was wrong. The comment-stripping above only removes # lines, not
+    # docstrings -- the fifth time in this project a check has matched prose
+    # describing the very thing it forbids. Check the behaviour instead.
+    check("test ptt: the reason is written down where the next reader will see it",
+          "EXCLUSIVE" in src and "TIOCEXCL" in src)
+    check("test ptt: it looks for the running engine's controller",
+          'eng_ptt = getattr(eng, "ptt", None)' in body)
+    check("test ptt: it compares the method before reusing it",
+          'getattr(eng_ptt, "method", None) == method' in body)
+    check("test ptt: a live session is left alone", "Not testing PTT" in body)
+
+    # --- it really keys the engine's controller rather than making another
+    keyed = []
+
+    class FakePtt:
+        method = "RTS"
+        def ptt_on(self): keyed.append("on")
+        def ptt_off(self): keyed.append("off")
+
+    logs = []
+    app = _types.SimpleNamespace(
+        engine=_types.SimpleNamespace(ptt=FakePtt()),
+        ptt_var=_types.SimpleNamespace(get=lambda: "RTS"),
+        _log=logs.append,
+        _session_busy=lambda: False,
+    )
+    # If this reached the old path it would try to open a real serial port,
+    # and with no serial_port_var on the namespace it would raise instead.
+    App._test_ptt(app)
+    for _ in range(60):
+        if "off" in keyed:
+            break
+        _t.sleep(0.05)
+    check("test ptt: the running modem's own PTT is keyed", keyed[:1] == ["on"])
+    check("test ptt: and released", "off" in keyed)
+    check("test ptt: the log says whose PTT it used",
+          any("running modem's own" in l for l in logs))
+
+    # --- a busy session is not interrupted for a test
+    keyed.clear(); logs.clear()
+    app.engine = _types.SimpleNamespace(ptt=FakePtt())
+    app._session_busy = lambda: True
+    App._test_ptt(app)
+    check("test ptt: nothing is keyed while a session moves data", keyed == [])
+    check("test ptt: and it says why", any("moving data" in l for l in logs))
+
+    # --- with no engine running, the old behaviour stands: open a controller
+    #     of its own. Checked by the warning path, which needs no hardware.
+    keyed.clear(); logs.clear()
+    warned = []
+    app2 = _types.SimpleNamespace(
+        engine=None,
+        ptt_var=_types.SimpleNamespace(get=lambda: "RTS"),
+        serial_port_var=_types.SimpleNamespace(get=lambda: ""),   # nothing set
+        _log=logs.append,
+        _session_busy=lambda: False,
+    )
+    # the real kwargs builder, so the standalone path is the real one
+    app2._serial_ptt_kwargs = _types.MethodType(App._serial_ptt_kwargs, app2)
+    import sara_pingpong as spp
+    real_box = spp.messagebox
+    spp.messagebox = _types.SimpleNamespace(
+        showwarning=lambda *a, **k: warned.append(a),
+        showerror=lambda *a, **k: warned.append(a))
+    try:
+        App._test_ptt(app2)
+    finally:
+        spp.messagebox = real_box
+    check("test ptt: with no engine it still takes the standalone path",
+          len(warned) == 1 and keyed == [])
+
+    # --- and the method must MATCH. Switching to a method the engine is not
+    #     using has to open a fresh controller, not key the old one: keying
+    #     the engine's CM108 when the operator selected RTS would test
+    #     nothing and could leave the radio keyed.
+    keyed.clear(); logs.clear(); warned.clear()
+    app3 = _types.SimpleNamespace(
+        engine=_types.SimpleNamespace(ptt=FakePtt()),      # method RTS
+        ptt_var=_types.SimpleNamespace(get=lambda: "DTR"),  # operator picked DTR
+        serial_port_var=_types.SimpleNamespace(get=lambda: ""),
+        _log=logs.append,
+        _session_busy=lambda: False,
+    )
+    app3._serial_ptt_kwargs = _types.MethodType(App._serial_ptt_kwargs, app3)
+    spp.messagebox = _types.SimpleNamespace(
+        showwarning=lambda *a, **k: warned.append(a),
+        showerror=lambda *a, **k: warned.append(a))
+    try:
+        App._test_ptt(app3)
+    finally:
+        spp.messagebox = real_box
+    check("test ptt: a different method does not key the engine's PTT",
+          keyed == [] and len(warned) == 1)
+
+
+def _ptt_methods_accepted_on_load(body):
+    """The methods restore_settings will accept, read from the source rather
+    than matched as a literal. v0.9.190: this check used to compare the exact
+    text "PTT_PIGPIO, PTT_HAMLIB)" and broke the moment CI-V was inserted
+    into the middle of that tuple -- a brittle match failing on a change that
+    was entirely correct."""
+    import re
+    m = re.search(r'if st\.get\("ptt"\) in \(([^)]*)\)', body, re.S)
+    return set(t.strip() for t in m.group(1).split(",")) if m else set()
+
+
+def _engine_sig_vars(body):
+    """The variables a change to which forces the engine to reopen."""
+    import re
+    m = re.search(r'return tuple\(g\(n\) for n in \((.*?)\)\)', body, re.S)
+    return set(t.strip().strip('"\'') for t in m.group(1).split(",")) if m else set()
+
+
+def test_terminal_without_a_window():
+    """v0.9.192, field (DW1IRF): "I had the chance to test our Terminal that
+    is built-in on our SARA FM. We need to add this also in the PI version."
+
+    A Pi gateway has no screen, and term_window.py subclasses tk.Toplevel --
+    so importing it at all needs tkinter, which a headless Raspberry Pi OS
+    Lite install does not have. The phone page could not have reached the
+    terminal even to ask for it.
+
+    Everything that is not a widget now lives in term_core, and term_window
+    imports it rather than keeping a second copy: two copies of a rule drift,
+    as the webmail's photo-shrink ladder did while both files carried a
+    comment claiming they were identical on purpose."""
+    import term_core, ax25_term, types as _t, sys, importlib
+
+    # --- the core must not need tkinter. If it ever does, a headless Pi
+    #     gets an ImportError at startup instead of a terminal.
+    real_tk = sys.modules.pop("tkinter", None)
+    sys.modules["tkinter"] = None          # any import of it now raises
+    try:
+        importlib.reload(term_core)
+        check("terminal: term_core imports with no tkinter at all", True)
+    except Exception as e:
+        check(f"terminal: term_core imports with no tkinter at all -- {e}", False)
+    finally:
+        del sys.modules["tkinter"]
+        if real_tk is not None:
+            sys.modules["tkinter"] = real_tk
+        importlib.reload(term_core)
+
+    # --- parsing what the operator typed
+    check("terminal: a plain callsign", term_core.parse_target("DX1PRD-12") == ("DX1PRD-12", []))
+    check("terminal: via a digipeater",
+          term_core.parse_target("DX1PRD-12 via DW1IRF") == ("DX1PRD-12", ["DW1IRF"]))
+    check("terminal: two digis, comma or space",
+          term_core.parse_target("DX1PRD-12 via DW1IRF,DX1FLR") == ("DX1PRD-12", ["DW1IRF", "DX1FLR"]))
+    check("terminal: three digis is refused (AX.25 allows two here)",
+          term_core.parse_target("A-1 via B,C,D") is None)
+    check("terminal: nonsense is refused rather than dialled",
+          term_core.parse_target("rubbish!") is None and term_core.parse_target("") is None)
+    check("terminal: the default terminal call takes an SSID",
+          term_core.default_call("DW1IRF") == "DW1IRF-7")
+
+    # --- a headless terminal against a fake app
+    sent = []
+    app = _t.SimpleNamespace(call_var=_t.SimpleNamespace(get=lambda: "DW1IRF"),
+                             engine=object(), _term_send=lambda frames: sent.append(frames),
+                             term=None)
+    import tempfile, shutil
+    d = tempfile.mkdtemp()
+    try:
+        term = term_core.HeadlessTerminal(app, d)
+        check("terminal: it suggests the station call with an SSID",
+              term.mycall == "DW1IRF-7")
+
+        # Refusals have to be sayable to someone holding only a phone.
+        why = term.connect("DX1PRD-12", mycall="DW1IRF")
+        check("terminal: the station's own callsign is refused for the terminal",
+              why is not None and "SSID" in why)
+        why = term.connect("", mycall="DW1IRF-7")
+        check("terminal: an empty target is refused with an example",
+              why is not None and "DX1PRD-12" in why)
+        app.engine = None
+        why = term.connect("DX1PRD-12", mycall="DW1IRF-7")
+        check("terminal: not running yet is said plainly",
+              why is not None and "isn't running" in why)
+        app.engine = object()
+
+        check("terminal: a good connect is accepted",
+              term.connect("DX1PRD-12", mycall="DW1IRF-7") is None)
+        check("terminal: a SABM went out", len(sent) == 1)
+        check("terminal: the app's receive path can find the session",
+              app.term is term.session)
+        check("terminal: connecting twice is refused while connected",
+              term.connect("DX1PRD-12") is not None)
+
+        # The target is remembered for next time, newest first.
+        term.connect("DW3IRF-7")           # refused, already connected
+        check("terminal: the target was remembered", "DX1PRD-12" in term.targets)
+        check("terminal: and saved where the window would find it",
+              term_core.load_settings(d).get("my_call") == "DW1IRF-7")
+
+        # --- the text buffer. Lines arrive in whatever chunks the frames
+        #     bring, so half a line must not show as a whole one.
+        term._on_text("MATABA:DX1PRD-12} Welcome\nType ? for he")
+        p = term.poll(0)
+        texts = [l["text"] for l in p["lines"]]
+        check("terminal: a complete line is shown",
+              any("Welcome" in t for t in texts))
+        check("terminal: a line without its newline yet is held back",
+              not any("Type ? for he" in t for t in texts))
+        term._on_text("lp\n")
+        texts = [l["text"] for l in term.poll(0)["lines"]]
+        check("terminal: and is shown once the rest arrives, in one piece",
+              any(t.endswith("Type ? for help") for t in texts))
+
+        # --- polling does not consume: a gateway can have two phones and a
+        #     laptop looking at it, and whichever polled last must not have
+        #     stolen the lines from the others.
+        a = term.poll(0); b = term.poll(0)
+        check("terminal: two watchers both see everything",
+              [l["text"] for l in a["lines"]] == [l["text"] for l in b["lines"]])
+        check("terminal: a watcher can ask only for what is new",
+              term.poll(a["last"])["lines"] == [])
+
+        # --- the buffer is capped, or a terminal left connected overnight
+        #     grows until the Pi notices
+        for i in range(term_core.MAX_BUFFER_LINES + 200):
+            term._add("them", f"line {i}")
+        check("terminal: the buffer is capped",
+              len(term._lines) <= term_core.MAX_BUFFER_LINES)
+        check("terminal: one poll is capped too, so a slow phone is not "
+              "handed the whole night at once",
+              len(term.poll(0)["lines"]) <= term_core.MAX_POLL_LINES)
+        check("terminal: it is the oldest that go",
+              term.poll(0)["lines"][-1]["text"].endswith(str(term_core.MAX_BUFFER_LINES + 199)))
+
+        # --- sending needs a connection
+        term.session.state = ax25_term.DISCONNECTED
+        check("terminal: sending while disconnected is refused with a reason",
+              term.send("hello") is not None)
+
+        # --- tick must not raise even when the session misbehaves: the
+        #     app's 100 ms poll calls it, and an exception there would stop
+        #     the modem's own polling, not just the terminal's.
+        class Boom:
+            state = ax25_term.CONNECTED
+            def tick(self): raise RuntimeError("boom")
+        term.session = Boom()
+        term.tick()
+        check("terminal: a failing tick is caught, not thrown into the poll loop",
+              any("boom" in l["text"] for l in term.poll(0)["lines"]))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+    # --- and it is actually reachable from the phone page
+    web = open("web_ui.py", encoding="utf-8").read()
+    check("terminal: the phone page has a Terminal tab", 'data-tab="term"' in web)
+    check("terminal: the tab is in the switcher, or the button would do nothing",
+          "'radio','chat','term','log','setup'" in web)
+    check("terminal: connect, disconnect and send are allowed actions",
+          all(a in web for a in ('"term_connect"', '"term_disconnect"', '"term_send"')))
+    check("terminal: its state is sent to the page", '"term": self._term_snapshot()' in web)
+    body = "\n".join(l for l in open("sara_pingpong.py", encoding="utf-8").read().splitlines()
+                     if not l.strip().startswith("#"))
+    check("terminal: the app builds one on demand", "term_core.HeadlessTerminal" in body)
+    check("terminal: and ticks it, or it would never retry or time out",
+          "t.tick()" in body)
+    check("terminal: the window shares the core rather than copying it",
+          "from term_core import" in open("term_window.py", encoding="utf-8").read())
+    # Every module is listed explicitly in the Windows build, even the ones
+    # PyInstaller would follow on its own. Keeping to that convention costs
+    # nothing and means a later move to a lazy import cannot quietly drop it,
+    # which is how baseline would have shipped missing.
+    check("terminal: the Windows build bundles term_core",
+          "--hidden-import term_core" in open("build_exe.bat", encoding="utf-8").read())
+
+
+def test_civ_keying():
+    """v0.9.190. DU2UXH's IC-7100 ignores RTS and DTR on its USB port -- the
+    USB SEND menu item that makes an IC-7300 watch a handshake line does not
+    exist on the 7100 -- so it keys by CAT command only. His UZ7HO is set to
+    "PTT port = CAT" on COM8 at 19200, which is why it works there, and SARA
+    FM set RTS into a radio that ignored it: the ping went out as audio with
+    the transmitter never keyed, and nothing in any log could say so, because
+    from the software's side the transmission succeeded.
+
+    v0.9.189 answered that through rigctld. This does it directly, because
+    the command is four bytes of payload and asking every Icom operator to
+    install Hamlib and keep a second program running is a poor trade."""
+    import ptt
+
+    # --- the frame. Getting a byte wrong here keys nothing, or worse, keys
+    #     another radio on the same CI-V bus.
+    key = ptt.civ_frame(0x88, True)
+    unkey = ptt.civ_frame(0x88, False)
+    check("CI-V: the transmit frame is exactly Icom's",
+          key == bytes.fromhex("FEFE88E01C0001FD"))
+    check("CI-V: the receive frame is exactly Icom's",
+          unkey == bytes.fromhex("FEFE88E01C0000FD"))
+    check("CI-V: the two differ only in the data byte",
+          key[:-2] == unkey[:-2] and key[-2] == 1 and unkey[-2] == 0)
+    check("CI-V: the controller address is the usual E0 for a PC", key[3] == 0xE0)
+    check("CI-V: another radio gets its own address in the frame",
+          ptt.civ_frame(0xA2, True)[2] == 0xA2)
+
+    # --- choosing the radio. An operator should not have to look up hex.
+    check("CI-V: a model name is understood", ptt.civ_address_from("IC-7100") == 0x88)
+    check("CI-V: the label as shown is understood",
+          ptt.civ_address_from("IC-7100 (88)") == 0x88)
+    check("CI-V: case does not matter", ptt.civ_address_from("ic-9700") == 0xA2)
+    check("CI-V: a bare hex address works, for a radio not listed or one "
+          "whose address was changed in its menu",
+          ptt.civ_address_from("88") == 0x88 and ptt.civ_address_from("0x88") == 0x88)
+    # Refusing beats guessing: a wrong address keys a different radio.
+    check("CI-V: nonsense is refused rather than guessed",
+          ptt.civ_address_from("nonsense") is None
+          and ptt.civ_address_from("") is None
+          and ptt.civ_address_from(None) is None)
+    check("CI-V: the broadcast and null addresses are refused",
+          ptt.civ_address_from("00") is None and ptt.civ_address_from("FF") is None)
+    check("CI-V: the picker offers the common Icoms",
+          any("IC-7100" in l for l in ptt.civ_labels())
+          and any("IC-9700" in l for l in ptt.civ_labels()))
+
+    # --- the controller writes those bytes to the port and nothing else.
+    #     In particular it must NOT drive RTS or DTR: on some interfaces one
+    #     of those is wired to something, and moving it would be a side
+    #     effect nobody asked for.
+    written = []
+
+    class FakeSerial:
+        def __init__(self, **kw): self.kw = kw; self.touched = []
+        def write(self, b): written.append(b)
+        def flush(self): pass
+        def close(self): pass
+        def __setattr__(self, k, v):
+            if k in ("rts", "dtr"):
+                object.__getattribute__(self, "touched").append(k)
+            object.__setattr__(self, k, v)
+
+    import sys, types as _t
+    fake_mod = _t.ModuleType("serial")
+    made = {}
+    def _mk(**kw):
+        s = FakeSerial(**kw); made["s"] = s; return s
+    fake_mod.Serial = _mk
+    real = sys.modules.get("serial")
+    sys.modules["serial"] = fake_mod
+    try:
+        c = ptt.PTTController(method=ptt.PTT_CIV, port="COM8", baudrate=19200,
+                              civ_address=0x88)
+        check("CI-V: the port opens", c.open())
+        check("CI-V: at the baud rate given, which must match the radio's menu",
+              made["s"].kw.get("baudrate") == 19200)
+        c.ptt_on()
+        check("CI-V: keying writes the transmit frame", written and written[0] == key)
+        c.ptt_off()
+        check("CI-V: releasing writes the receive frame", written[-1] == unkey)
+        check("CI-V: RTS and DTR are left alone", made["s"].touched == [])
+        c.close()
+    finally:
+        if real is not None:
+            sys.modules["serial"] = real
+        else:
+            del sys.modules["serial"]
+
+    # --- and it is reachable from the app, which was the whole failure mode
+    #     of the hamlib path before v0.9.189
+    body = "\n".join(l for l in open("sara_pingpong.py", encoding="utf-8").read().splitlines()
+                     if not l.strip().startswith("#"))
+    web = open("web_ui.py", encoding="utf-8").read()
+    check("CI-V: it is in the desktop method list",
+          "PTT_CIV" in body and "values=[PTT_VOX" in body)
+    check("CI-V: it is in the phone page's method list", '"CI-V"' in web)
+    check("CI-V: kwargs carry the address and baud",
+          '"civ_address": addr' in body and '"baudrate": baud' in body)
+    check("CI-V: the settings are saved and loaded",
+          '"civ_address":' in body and '("civ_address", "civ_addr_var")' in body)
+    check("CI-V: the method survives a restart",
+          "PTT_CIV" in _ptt_methods_accepted_on_load(body))
+    check("CI-V: changing the radio or speed restarts the engine",
+          {"civ_addr_var", "civ_baud_var"} <= _engine_sig_vars(body))
+    check("CI-V: the phone page can save them", '"civ_address": ("civ_addr_var"' in web)
+    check("CI-V: it reuses the existing serial port field rather than adding "
+          "a second one to get wrong",
+          'messagebox.showwarning("Serial port", "Pick the radio\'s CAT / CI-V port' in body)
+
+
+def test_hamlib_ptt_is_reachable():
+    """v0.9.189. DU2UXH reported the serial port not keying an IC-7100. It
+    never will: that radio presents RTS and DTR on its USB port but does not
+    use them -- the USB SEND menu item that makes an IC-7300 watch a handshake
+    line does not exist on the 7100 -- so PTT there has to be a CAT command.
+    Same for the IC-9700 and IC-705.
+
+    ptt.py had spoken rigctld since it was written, sending "T 1" and "T 0"
+    over TCP. It was simply never offered in the method list, so the
+    capability sat in the file unreachable. Everything below is about it being
+    REACHABLE, because the keying code itself was never the problem."""
+    import ptt, socket, threading, time as _t
+
+    check("hamlib: the method constant exists", hasattr(ptt, "PTT_HAMLIB"))
+
+    src = open("sara_pingpong.py", encoding="utf-8").read()
+    body = "\n".join(l for l in src.splitlines() if not l.strip().startswith("#"))
+    web = open("web_ui.py", encoding="utf-8").read()
+    webbody = "\n".join(l for l in web.splitlines() if not l.strip().startswith("#"))
+
+    # Six places, and missing any ONE of them leaves a setting that looks
+    # present and does nothing. That is exactly how //WL2K looked inert for a
+    # version with one call site missed.
+    check("hamlib: it is imported", "PTT_HAMLIB" in body)
+    check("hamlib: it is in the desktop method list",
+          "PTT_HAMLIB])" in body.replace("\n", " ").replace("  ", " "))
+    check("hamlib: it is in the phone page's method list",
+          '"HAMLIB"' in webbody)
+    check("hamlib: host and port can be entered",
+          "hamlib_host_var" in body and "hamlib_port_var" in body)
+    check("hamlib: the host and port are saved",
+          '"hamlib_host":' in body and '"hamlib_port":' in body)
+    check("hamlib: and loaded again",
+          '("hamlib_host", "hamlib_host_var")' in body)
+    # Without the method in the accepted-on-load list it would silently fall
+    # back to VOX on the next start -- the station would come up not keying
+    # and nothing would say why.
+    check("hamlib: the saved method survives a restart",
+          "PTT_HAMLIB" in _ptt_methods_accepted_on_load(body))
+    check("hamlib: the phone page can save the host and port",
+          '"hamlib_host": ("hamlib_host_var"' in web)
+    # A changed host has to reopen PTT, or it sits in the settings doing
+    # nothing until someone restarts by hand.
+    check("hamlib: changing the host or port restarts the engine",
+          {"hamlib_host_var", "hamlib_port_var"} <= _engine_sig_vars(body))
+    check("hamlib: kwargs are built for it",
+          '"hamlib_host": host' in body and '"hamlib_port": port' in body)
+
+    # --- and it really keys: a fake rigctld, to check the bytes on the wire
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    seen = []
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            conn.settimeout(3.0)
+            deadline = _t.time() + 3.0
+            while _t.time() < deadline:
+                try:
+                    data = conn.recv(64)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                seen.append(data)
+                if len(seen) >= 2:
+                    break
+            conn.close()
+        except Exception:
+            pass
+
+    th = threading.Thread(target=serve, daemon=True)
+    th.start()
+    _t.sleep(0.1)
+    c = ptt.PTTController(method=ptt.PTT_HAMLIB, hamlib_host="127.0.0.1", hamlib_port=port)
+    opened = c.open()
+    check("hamlib: it connects to rigctld", opened)
+    c.ptt_on()
+    _t.sleep(0.1)
+    c.ptt_off()
+    _t.sleep(0.3)
+    th.join(timeout=2)
+    srv.close()
+    joined = b"".join(seen)
+    check("hamlib: keying sends rigctld's transmit command", b"T 1" in joined)
+    check("hamlib: unkeying sends the receive command", b"T 0" in joined)
+
+    # A refused connection must be reported, not swallowed: a station whose
+    # PTT silently does nothing is worse than one that will not start.
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()
+    bad = ptt.PTTController(method=ptt.PTT_HAMLIB, hamlib_host="127.0.0.1",
+                            hamlib_port=dead_port)
+    raised = False
+    try:
+        bad.open()
+    except Exception:
+        raised = True
+    check("hamlib: rigctld not running is an error, not silence", raised)
+    # v0.9.191, field (DU2UXH): he picked HAMLIB without rigctld installed and
+    # got "PTT (HAMLIB): timed out" -- true, and useless. HAMLIB talks to a
+    # SEPARATE program; the message has to say that, and point at the option
+    # that needs no second program, because an Icom is the common case.
+    msg = ""
+    try:
+        bad.open()
+    except Exception as e:
+        msg = str(e)
+    check("hamlib: the failure names rigctld", "rigctld" in msg)
+    check("hamlib: it says rigctld is a separate program to install and run",
+          "separate program" in msg and "running" in msg)
+    check("hamlib: and it points Icom operators at CI-V, which needs nothing else",
+          "CI-V" in msg)
+
+
+def test_the_version_probe():
+    """v0.9.188. "Can we add a way to know the version when we Ping on another
+    stations Gateway or User?" Yes, with one constraint that shapes the whole
+    design: is_pingpong() refuses a ping whose flag byte carries a bit it does
+    not recognise, so a station older than 0.9.188 in BRIDGE mode -- which is
+    how every gateway runs -- does not see a version-flagged ping as a ping at
+    all. On an ordinary ping that would make a working gateway look dead. So
+    the flag is only ever set by an explicit probe."""
+    import protocol as proto
+
+    base = 2 + 2 * proto.CALLSIGN_FIELD_LEN
+
+    # --- an ordinary ping must be byte-for-byte what it always was, or the
+    #     whole point of keeping the probe separate is lost.
+    plain = proto.make_ping("K6IRF", "DW1IRF", 7, want_carrier=True)
+    check("version: an ordinary ping is unchanged (no version bit)",
+          len(plain) == base + 1 and not (plain[base] & proto.PING_FLAG_VERSION))
+    probe = proto.make_ping("K6IRF", "DW1IRF", 7, want_carrier=True, want_version=True)
+    check("version: the probe sets the bit and nothing else grows",
+          len(probe) == base + 1 and (probe[base] & proto.PING_FLAG_VERSION))
+    check("version: the probe still asks for the carrier figure",
+          proto.PingPongMessage.unpack(probe).want_carrier)
+    check("version: and it is read back as a version request",
+          proto.PingPongMessage.unpack(probe).want_version)
+    check("version: an ordinary ping is NOT read as a version request",
+          not proto.PingPongMessage.unpack(plain).want_version)
+
+    # --- an ordinary PONG must also stay exactly as it was, because an older
+    #     station validates the reply by exact length and would reject a
+    #     longer one -- the ping would look unanswered.
+    for want_carrier in (False, True):
+        old_shape = proto.make_pong("DW1IRF", "K6IRF", 7, 29, -28,
+                                    18 if want_carrier else None, want_carrier)
+        check(f"version: an ordinary PONG keeps its old length "
+              f"(carrier={want_carrier})",
+              len(old_shape) == (base + 3 if want_carrier else base + 2))
+
+    # --- the version rides only when asked, in both PONG shapes
+    for want_carrier, expect in ((False, base + 6), (True, base + 7)):
+        out = proto.make_pong("DW1IRF", "K6IRF", 7, 29, -28,
+                              18 if want_carrier else None, want_carrier,
+                              version=(0, 9, 188))
+        m = proto.PingPongMessage.unpack(out)
+        check(f"version: a PONG with a version is {expect} bytes "
+              f"(carrier={want_carrier})", len(out) == expect)
+        check(f"version: it reads back (carrier={want_carrier})",
+              m.report_version == (0, 9, 188))
+        check(f"version: the report survives alongside it (carrier={want_carrier})",
+              m.report_snr_db == 29 and m.report_level_dbfs == -28)
+        check(f"version: the carrier figure is not confused with version bytes "
+              f"(carrier={want_carrier})",
+              m.report_carrier_snr_db == (18 if want_carrier else None))
+        check(f"version: bridge mode still recognises it (carrier={want_carrier})",
+              proto.is_pingpong(out))
+
+    # --- a patch number past 255. The patch here moves several times a day,
+    #     so one byte would have overflowed within weeks; this is why the
+    #     wire format spends two bytes on it.
+    big = proto.make_pong("DW1IRF", "K6IRF", 7, 29, -28, None, False,
+                          version=(1, 12, 1300))
+    check("version: a three-figure patch survives",
+          proto.PingPongMessage.unpack(big).report_version == (1, 12, 1300))
+    check("version: a major/minor past 0.9 survives",
+          proto.version_str(proto.PingPongMessage.unpack(big).report_version) == "1.12.1300")
+
+    # --- reading our own version string
+    check("version: the running version is read from its string",
+          proto.version_tuple("sara-fm-0.9.188") == (0, 9, 188))
+    check("version: a bare number works too",
+          proto.version_tuple("0.9.188") == (0, 9, 188))
+    check("version: an unreadable version reports nothing rather than a wrong number",
+          proto.version_tuple("sara-fm-unknown") is None
+          and proto.version_tuple("") is None and proto.version_tuple(None) is None)
+
+    # --- what an OLDER station does with our frames, which is the whole
+    #     reason for the design. Re-create the old parser's rules exactly.
+    OLD_LENGTHS = (base, base + 1, base + 2, base + 3)
+    OLD_FLAGS = proto.PING_FLAG_CARRIER | proto.PING_FLAG_QUIETER
+
+    def old_accepts(payload):
+        if len(payload) not in OLD_LENGTHS:
+            return False
+        if payload[0] not in (proto.MSG_PING, proto.MSG_PONG):
+            return False
+        if len(payload) == base + 1 and (payload[0] != proto.MSG_PING
+                                        or payload[base] == 0
+                                        or payload[base] & ~OLD_FLAGS):
+            return False
+        return True
+
+    check("version: an older station still accepts our ordinary ping",
+          old_accepts(plain))
+    check("version: an older station still accepts our ordinary PONG",
+          old_accepts(proto.make_pong("DW1IRF", "K6IRF", 7, 29, -28, 18, True)))
+    # And the two it will NOT accept -- known, accepted, and the reason the
+    # probe is a separate button.
+    check("version: an older bridge-mode station ignores the PROBE "
+          "(so silence means 'older than 0.9.188')", not old_accepts(probe))
+    check("version: an older station would reject a version-carrying PONG, "
+          "which is why one is only ever sent to a station that asked",
+          not old_accepts(proto.make_pong("DW1IRF", "K6IRF", 7, 29, -28,
+                                          18, True, version=(0, 9, 188))))
+
+    # --- the station side is actually wired up. A protocol can be perfect
+    #     and never called: the //WL2K setting looked inert for a whole
+    #     version because one call site was missed.
+    src = open("sara_pingpong.py", encoding="utf-8").read()
+    body = "\n".join(l for l in src.splitlines() if not l.strip().startswith("#"))
+    check("version: the probe has an entry point", "_send_version_probe" in body)
+    check("version: the probe is what sets the flag, not the ordinary ping",
+          "want_version=True" in body and body.count("want_version=True") == 1)
+    check("version: a station answers a version request with its own version",
+          "proto.version_tuple(ofdm.VERSION)" in body)
+    check("version: an answered version is shown to the operator",
+          "runs SARA FM" in body)
+    check("version: answering without a version is reported as 'older'",
+          "older than 0.9.188" in body)
+    web = open("web_ui.py", encoding="utf-8").read()
+    check("version: the phone page has the button",
+          'data-act="version"' in web and '"version"' in web)
+
+
+def test_the_baseline_record():
+    """v0.9.187. A gateway's audio is only as good as the last time somebody
+    AT that gateway tuned it: a user tuning TO it changes nothing there,
+    which is right, but nothing recorded what the reference was set to. A
+    reference that drifts takes every station tuned against it with it and
+    stays self-consistent while being wrong. So the numbers that already
+    pass through the end of a tune are written down."""
+    import baseline, tempfile, os
+
+    # --- the file keeps its shape even when half the readings are missing.
+    # "we did not measure this" and "this key did not exist in that version"
+    # must not look the same to whatever reads it later.
+    rec = baseline.make_record(when="2026-12-07T22:44:00-0800", callsign="K6IRF",
+                               peer="DW1IRF", status="ok", rx_level_dbfs=-11,
+                               rx_gain_db=22, tx_pct=49, data_carrier_db=18,
+                               their_snr_db=29, their_raw_dbfs=-28,
+                               gateway=True, rx_in_target=True,
+                               my_input_clipping=False, data_flat=False)
+    lines = baseline.format_record(rec)
+    check("baseline: every field is written, in a fixed order",
+          [l.split("=")[0] for l in lines] == list(baseline.FIELDS))
+    sparse = baseline.make_record(peer="DW1IRF", status="no_reply")
+    check("baseline: a mostly-empty record still has every key",
+          len(baseline.format_record(sparse)) == len(baseline.FIELDS))
+
+    # dB carry a sign so +22 and -22 cannot be confused at a glance; percent
+    # does not, because a negative TX level is not a thing.
+    check("baseline: dB values are signed", "rx_gain_db=+22" in lines
+          and "data_carrier_db=+18" in lines and "their_snr_db=+29" in lines)
+    check("baseline: percent is not signed", "tx_pct=49" in lines)
+    check("baseline: levels read as plain negatives", "rx_level_dbfs=-11" in lines
+          and "their_raw_dbfs=-28" in lines)
+    check("baseline: flags read as yes/no", "gateway=yes" in lines
+          and "my_input_clipping=no" in lines)
+
+    # --- round trip, because the file is both read by eye and parsed
+    text = "\n".join(baseline.format_file([rec, sparse]))
+    back = baseline.parse_file(text)
+    check("baseline: records survive a round trip", len(back) == 2
+          and back[0]["peer"] == "DW1IRF" and back[0]["rx_gain_db"] == "+22")
+    check("baseline: newest record is last", back[1]["status"] == "no_reply")
+    check("baseline: comments and blank lines are ignored",
+          len(baseline.parse_file("# a comment\n\n" + text)) == 2)
+    # An older version reading a newer file must not quietly drop what it
+    # does not understand, or rewriting the file would destroy history.
+    odd = baseline.parse_file(text + "\n---\nsomething_new=42\npeer=DV1UK\n")
+    check("baseline: an unknown key is preserved, not dropped",
+          odd[-1].get("something_new") == "42")
+
+    # --- drift, which is the entire reason the file exists
+    old = baseline.make_record(peer="DW1IRF", status="ok", rx_gain_db=22,
+                               tx_pct=49, data_carrier_db=18, their_snr_db=29)
+    worse = baseline.make_record(peer="DW1IRF", status="ok", rx_gain_db=40,
+                                 tx_pct=49, data_carrier_db=18, their_snr_db=29)
+    notes = baseline.drift_notes(worse, old)
+    check("baseline: a big rise in RX gain is reported",
+          any("risen" in n and "+18" in n for n in notes))
+    check("baseline: and it says to check the audio lead, which is what it means",
+          any("lead" in n or "plugs" in n for n in notes))
+
+    same = baseline.make_record(peer="DW1IRF", status="ok", rx_gain_db=24,
+                                tx_pct=52, data_carrier_db=17, their_snr_db=28)
+    check("baseline: ordinary wobble says nothing -- a file that cries about "
+          "1 dB teaches people to ignore it", baseline.drift_notes(same, old) == [])
+
+    slow = baseline.make_record(peer="DW1IRF", status="ok", rx_gain_db=22,
+                                tx_pct=49, data_carrier_db=11, their_snr_db=29)
+    dn = baseline.drift_notes(slow, old)
+    check("baseline: a drop in the data carriers is reported",
+          any("slower" in n for n in dn))
+    check("baseline: and it says the figure is measured at the far end",
+          any("measured at" in n for n in dn))
+
+    deaf = baseline.make_record(peer="DW1IRF", status="ok", rx_gain_db=22,
+                                tx_pct=49, data_carrier_db=18, their_snr_db=20)
+    dn2 = baseline.drift_notes(deaf, old)
+    check("baseline: a drop in what they hear is reported",
+          any("worse" in n for n in dn2))
+    check("baseline: and it does not send anyone to a level control, because "
+          "no knob changes S/N",
+          any("antenna" in n or "feeder" in n or "interference" in n for n in dn2))
+
+    check("baseline: nothing to compare against says nothing",
+          baseline.drift_notes(worse, None) == [])
+
+    # Comparing against a DIFFERENT station would be meaningless: the gain a
+    # path needs is the path, so +12 dB to one station and +34 to another is
+    # two distances, not drift.
+    hist = [baseline.make_record(peer="4I1JKA", status="ok", rx_gain_db=34),
+            old]
+    check("baseline: the comparison is against the same station only",
+          baseline.last_for_peer(hist, "DW1IRF") is old
+          and baseline.last_for_peer(hist, "4I1JKA")["rx_gain_db"] == "+34")
+    check("baseline: a failed tune is not used as a reference",
+          baseline.last_for_peer([baseline.make_record(peer="DW1IRF",
+                                  status="no_reply", rx_gain_db=5)], "DW1IRF") is None)
+    check("baseline: an unknown station has no reference",
+          baseline.last_for_peer(hist, "DX1PAR") is None)
+
+    # --- the file does not grow for ever on a station that tunes daily
+    many = [baseline.make_record(peer="DW1IRF", status="ok", rx_gain_db=i)
+            for i in range(80)]
+    kept = baseline.trim(many, 60)
+    check("baseline: the file is capped", len(kept) == 60)
+    check("baseline: and it is the OLDEST that go, not the newest",
+          kept[-1]["rx_gain_db"] == "+79")
+
+    # --- append_record on a real file, including the failure that must not
+    #     break a tune
+    d = tempfile.mkdtemp()
+    try:
+        path = os.path.join(d, "paredn_baseline.txt")
+        baseline.append_record(path, old)
+        notes2 = baseline.append_record(path, worse)
+        check("baseline: appending to a real file reports the drift",
+              any("risen" in n for n in notes2))
+        on_disk = baseline.parse_file(open(path, encoding="utf-8").read())
+        check("baseline: both records are on disk, newest last",
+              len(on_disk) == 2 and on_disk[-1]["rx_gain_db"] == "+40")
+        check("baseline: the file explains itself to whoever opens it",
+              open(path, encoding="utf-8").read().lstrip().startswith("#"))
+        # A read-only file must not raise: bookkeeping may never cost a tune.
+        ro = os.path.join(d, "sub", "nope.txt")
+        check("baseline: an unwritable path is survived quietly",
+              baseline.append_record(ro, old) == [])
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+    # --- the one-line log summary
+    check("baseline: the log line names the numbers that matter",
+          "RX -11 dBFS" in baseline.summary_line(rec)
+          and "TX 49%" in baseline.summary_line(rec)
+          and "+18 dB" in baseline.summary_line(rec)
+          and "DW1IRF" in baseline.summary_line(rec))
+    check("baseline: a record with no readings still gives a usable line",
+          "status no_reply" in baseline.summary_line(sparse))
+
+    # --- and the hook is actually wired to the places a tune concludes.
+    # The module could be perfect and never called; that is how the //WL2K
+    # setting looked inert for a version, having missed one call site.
+    src = open("sara_pingpong.py", encoding="utf-8").read()
+    body = "\n".join(l for l in src.splitlines() if not l.strip().startswith("#"))
+    check("baseline: the recorder is called where a tune concludes",
+          body.count("self._record_baseline(") == 3)
+    check("baseline: the RX half passes on the level it settled at",
+          "my_level_dbfs" in body)
+    check("baseline: recording cannot break a tune (it is inside a try)",
+          "baseline not recorded" in body)
+    # baseline is imported lazily INSIDE the method, so PyInstaller cannot
+    # see it by following imports and the Windows build would ship without
+    # it -- failing only at run time, on a gateway, as "ModuleNotFoundError".
+    # fec_cc is in that list for the same reason.
+    bat = open("build_exe.bat", encoding="utf-8").read()
+    check("baseline: the Windows build is told to bundle it",
+          "--hidden-import baseline" in bat)
+
+
 def test_saved_stations_all_stay_listed():
     """v0.9.115, field (DW1IRF-5): pinged and saved DV1UK, then typed DX1PAR,
     pinged and saved -- "when I clicked on dropdown only DX1PAR is
@@ -9234,6 +10586,16 @@ if __name__ == "__main__":
     test_ptt_release_recovers()
     test_errors_reported_not_namerror()
     test_ptt_watchdog_gui()
+    test_follow_renumbered()
+    test_cm108_close_uses_learned_length()
+    test_ptt_follows_renumbered_board()
+    test_ptt_close_keeps_stuck_release()
+    test_serial_ptt_stuck_after_close()
+    test_force_release()
+    test_ptt_watchdog_after_stop()
+    test_disconnect_adopts_stuck_ptt()
+    test_tx_lamp_honest()
+    test_ptt_test_button_renumbered_and_stuck()
     test_link_report_trailer()
     test_speed_controller_rules()
     test_auto_strong_signal_losses()
@@ -9253,6 +10615,7 @@ if __name__ == "__main__":
     test_auto_holds_failed_mode()
     test_carrier_sense_ignores_non_sara_busy_in_session()
     test_dcd_ignores_steady_tone()
+    test_dcd_quiet_whine_below_stations()
     test_slow_pc_handling()
     test_dcd_holds_through_missed_header()
     test_session_retry_accounting()
@@ -9316,6 +10679,12 @@ if __name__ == "__main__":
     test_pinging_remembers_the_station()
     test_web_buttons_show_the_press()
     test_saved_stations_all_stay_listed()
+    test_the_baseline_record()
+    test_the_version_probe()
+    test_terminal_without_a_window()
+    test_civ_keying()
+    test_hamlib_ptt_is_reachable()
+    test_test_ptt_does_not_fight_the_engine()
     # v0.9.163: the per-station clock statistics live in their own file, so
     # run it here too -- a suite that does not run a test lets it rot.
     try:
@@ -9388,6 +10757,115 @@ if __name__ == "__main__":
         import subprocess
         r = subprocess.run([sys.executable,
                             os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_vara_mode.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("VARA mode through the VerityRF engine (test_vara_mode.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("VARA mode through the VerityRF engine (test_vara_mode.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_verityrf_setup.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("VerityRF gateway setup (test_verityrf_setup.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("VerityRF gateway setup (test_verityrf_setup.py)", False, str(ex))
+    try:                                                   # v0.9.216
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_gateway_role.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Gateway role and the shared radio lock (test_gateway_role.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Gateway role and the shared radio lock (test_gateway_role.py)", False, str(ex))
+    try:                                                   # v0.9.239
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_level_loop.py")],
+                           capture_output=True, text=True, timeout=900)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Automatic TX level (test_level_loop.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Automatic TX level (test_level_loop.py)", False, str(ex))
+    try:                                                   # v0.9.243
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_always_on.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Always-on volunteer station (test_always_on.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Always-on volunteer station (test_always_on.py)", False, str(ex))
+    try:                                                   # v0.9.235
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_two_radios.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Two radios at one station (test_two_radios.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Two radios at one station (test_two_radios.py)", False, str(ex))
+    try:                                                   # v0.9.221
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_simple_view.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Simple / advanced settings (test_simple_view.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Simple / advanced settings (test_simple_view.py)", False, str(ex))
+    try:                                                   # v0.9.226
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_ptt_server.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("SARA FM keys the radio for VerityRF (test_ptt_server.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("SARA FM keys the radio for VerityRF (test_ptt_server.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_vara_door.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Auto: the modem follows the Winlink session; no orphaned VerityRF (test_vara_door.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Auto: the modem follows the Winlink session; no orphaned VerityRF (test_vara_door.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_install.py")],
+                           capture_output=True, text=True, timeout=300)
+        tail = (r.stdout or "").strip().splitlines()
+        check("installer, settings carried over, console, Flex gauges (test_install.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("installer, settings carried over, console, Flex gauges (test_install.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          "test_channel_share.py")],
                            capture_output=True, text=True, timeout=300)
         tail = (r.stdout or "").strip().splitlines()
@@ -9417,6 +10895,17 @@ if __name__ == "__main__":
               r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
     except Exception as ex:
         check("the clean probe must be reachable (test_clean_probe.py)", False, str(ex))
+    try:
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_ldpc.py")],
+                           capture_output=True, text=True, timeout=900)
+        tail = (r.stdout or "").strip().splitlines()
+        check("the LDPC code, and v0.9.183 interop (test_ldpc.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("the LDPC code, and v0.9.183 interop (test_ldpc.py)", False, str(ex))
     print("=" * 60)
     n_fail = sum(1 for _, s, _ in results if s == FAIL)
     n_pass = sum(1 for _, s, _ in results if s == PASS)

@@ -1,0 +1,323 @@
+event: spectrum
+data: {"db":[-79.66804504394531,-82.71488189697266,-87.71200561523438,-79.89250946044922,-68.7993392944336,-62.88993835449219,-70.42448425292969,-79.47259521484375,-73.8536148071289,-86.56169891357422,-73.7196044921875,-92.57353973388672,-86.30973052978516,-73.8083724975586,-81.95997619628906,-72.91128540039062,-72.87478637695312,-74.30858612060547,-73.2447509765625,-75.38214874267578,-79.02063751220703,-88.50091552734375,-83.7522964477539,-91.11598205566406,-80.56126403808594,-77.489990234375,-77.8274917602539,-77.79720306396484,-80.89740753173828,-82.15099334716797,-79.85371398925781,-78.933837890625,-81.15591430664062,-79.4236831665039,-77.54200744628906,-76.53121185302734,-74.62455749511719,-73.27339935302734,-71.91890716552734,-67.83625030517578,-62.88278579711914,-60.54515838623047,-59.2915153503418,-60.09312057495117,-62.60771179199219,-65.8646240234375,-69.743408203125,-69.38475799560547,-70.48136138916016,-69.48899841308594,-72.1767807006836,-68.2569808959961,-65.36165618896484,-55.32474899291992,-52.56223678588867,-55.434078216552734,-65.35966491699219,-67.76014709472656,-69.74664306640625,-67.10688781738281,-65.67810821533203,-63.488887786865234,-63.83684158325195,-65.37728118896484,-68.28180694580078,-76.53482055664062,-75.38670349121094,-66.70171356201172,-63.59489440917969,-61.98509216308594,-61.897003173828125,-56.47465133666992,-55.651607513427734,-60.48436737060547,-73.56034088134766,-91.1570816040039,-81.12159729003906,-83.14163970947266,-79.61538696289062,-76.55537414550781,-70.34712982177734,-60.460060119628906,-57.67462158203125,-60.64067459106445,-71.1890869140625,-73.4238510131836,-80.22523498535156,-78.09821319580078,-84.76361083984375,-83.143310546875,-86.48036193847656,-86.66899871826172,-90.2970962524414,-86.09941101074219,-93.46541595458984,-86.65035247802734,-108.43316650390625,-88.61827087402344,-90.171630859375,-85.88059997558594,-89.27079010009766,-102.83416748046875,-109.77873992919922,-103.64533233642578,-97.1243667602539,-92.77090454101562,-96.67587280273438,-92.8776626586914,-96.27935791015625,-97.04405975341797,-93.87535858154297,-95.69551086425781,-96.37175750732422,-88.95626831054688,-92.48651123046875,-89.73265075683594,-90.4079818725586,-98.41726684570312,-111.99332427978516,-95.16526794433594,-94.84963989257812,-103.69347381591797,-105.13882446289062,-93.98818969726562,-97.2996826171875,-106.4504165649414,-103.07910919189453,-104.6836929321289,-95.7529067993164,-96.21460723876953,-99.72128295898438,-112.9145736694336,-97.61048889160156,-95.71223449707031,-97.56526184082031,-97.26556396484375,-101.82868194580078,-92.76911926269531,-94.76637268066406,-100.12665557861328,-100.28262329101562,-99.80641174316406,-97.30423736572266,-91.90153503417969,-92.6656265258789,-100.23405456542969,-100.2237319946289,-99.82148742675781,-107.34402465820312,-102.88235473632812,-97.60948181152344,-106.56491088867188,-98.62234497070312,-99.36491394042969,-94.90412902832031,-99.05543518066406,-100.87322235107422,-100.56938934326172,-110.72869873046875,-102.74486541748047,-100.2938232421875,-102.85806274414062,-105.15937042236328,-100.53253936767578,-94.2812728881836,-100.56446838378906,-107.52992248535156,-110.4468994140625,-104.14802551269531,-102.80162048339844,-118.57286071777344,-102.31082916259766,-102.39637756347656,-102.22392272949219,-100.08121490478516,-103.5807113647461,-101.68988037109375,-99.78443908691406,-109.06452178955078,-110.51651000976562,-110.96000671386719,-120.0,-106.53286743164062,-98.93766784667969,-96.16047668457031,-96.95682525634766,-98.6019287109375,-99.85924530029297,-103.62831115722656,-102.72538757324219,-117.11798095703125,-103.76158905029297,-110.02799987792969,-109.89614868164062,-100.23980712890625,-100.64080810546875,-109.7523422241211,-101.84600830078125,-99.72499084472656,-104.01152038574219,-103.27625274658203,-96.81013488769531,-96.90959930419922,-105.0992202758789,-105.9425277709961,-120.0,-103.80119323730469,-103.13330841064453,-97.89360046386719,-97.8603744506836,-99.76145935058594,-98.76324462890625,-102.773681640625,-96.2924575805664,-100.01380920410156,-99.56269073486328,-98.59864044189453,-102.04417419433594,-99.400146484375,-99.1019058227539,-102.2109603881836,-105.81237030029297,-105.50194549560547,-98.5196304321289,-111.50679779052734,-98.70296478271484,-102.98621368408203,-106.1351089477539,-109.72415161132812,-103.52680206298828,-107.51850128173828,-94.21841430664062,-93.9437255859375,-95.49021911621094,-94.97252655029297,-100.27985382080078,-109.9459228515625,-102.85686492919922,-102.08160400390625,-107.6921157836914,-103.41145324707031,-102.03743743896484,-106.40621185302734,-100.16708374023438,-102.20445251464844,-104.06971740722656,-104.14768981933594,-109.44232940673828,-102.32954406738281,-103.97100830078125,-111.04386901855469,-102.97065734863281,-103.02845764160156,-109.2183609008789,-104.04918670654297,-103.69842529296875],"hz_per_bin":23.4375,"t":1797060087.246837,"type":"spectrum"}
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.41337513409343,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.0697849715897,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-4.898883814086834,"out_rms_db":-15.616958957014049,"peak_db":-56.505077098624085,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060502.9744263,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: system
+data: {"cb_max_ms":0.08,"cpu_pct":0.0,"cpu_sys_pct":19.8,"cpus":8,"every":2.0,"in_lost":0,"in_lost_1m":0,"late":0,"late_1m":0,"mem_total_mb":12173.6,"mem_used_mb":9097.8,"os":"windows","out_lost":0,"out_lost_1m":0,"rss_mb":101.0,"rx_lag_max_s":0.0,"rx_lag_s":0.0,"t":1797060503.0245986,"type":"system","unavailable":{"underruns":"this sound backend does not report underruns (a device failure shows as a restart)"},"underruns":null,"underruns_1m":null}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.41468053266416,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.036572676884,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-5.5302565734587645,"out_rms_db":-15.57150653875232,"peak_db":-57.05384206556288,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060503.227926,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.44033532486617,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.26911198924434,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-5.715608778163565,"out_rms_db":-15.72706725857027,"peak_db":-56.157595177235635,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060503.4808867,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.44274702876739,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.11763668668965,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.024576908345241,"out_rms_db":-15.656665368968985,"peak_db":-55.98893182649838,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060503.7340982,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.44570959862672,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.00488844736222,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-5.665589535027793,"out_rms_db":-15.760267765202096,"peak_db":-56.68417395168262,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060503.9875164,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.44900793461635,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-65.28976646205577,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-4.714481996905491,"out_rms_db":-15.631049230065301,"peak_db":-55.98893182649838,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060504.240935,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.45040559025539,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-65.22415041586662,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-4.181520274807532,"out_rms_db":-15.653431252026667,"peak_db":-56.505077098624085,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060504.4950984,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.45804244174617,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.27193246590575,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-5.891410789342217,"out_rms_db":-15.617613685718423,"peak_db":-55.98893182649838,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060504.7483604,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.46405753970302,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.06188338058044,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.087391279189941,"out_rms_db":-15.586528907653685,"peak_db":-56.32959861247399,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060505.0032456,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: system
+data: {"cb_max_ms":0.03,"cpu_pct":3.1,"cpu_sys_pct":38.5,"cpus":8,"every":2.0,"in_lost":0,"in_lost_1m":0,"late":0,"late_1m":0,"mem_total_mb":12173.6,"mem_used_mb":9005.0,"os":"windows","out_lost":0,"out_lost_1m":0,"rss_mb":101.0,"rx_lag_max_s":0.0,"rx_lag_s":0.0,"t":1797060505.0541875,"type":"system","unavailable":{"underruns":"this sound backend does not report underruns (a device failure shows as a restart)"},"underruns":null,"underruns_1m":null}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4680463344808,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.80688205881532,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-5.940124743247317,"out_rms_db":-16.255716193786387,"peak_db":-56.68417395168262,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060505.2577026,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: log
+data: {"dir":"<","t":1797060505.303285,"text":"PTT OFF","type":"log"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.47405847436097,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-67.07987463767279,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-57.63962958760263,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.8,"level_db":-87.6,"vara":false},"snr":18.3,"state":"linked","t":1797060505.5110593,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.47715473066086,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.46785506005058,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-53.28383172481285,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-83.7,"level_db":-82.8,"vara":false},"snr":18.3,"state":"linked","t":1797060505.7652304,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.47699246375109,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-67.26966210624992,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-57.05384206556288,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.1,"level_db":-84.3,"vara":false},"snr":18.3,"state":"linked","t":1797060506.0185502,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":187,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.46637158238413,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-49.33299371201614,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-38.87482206302061,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.4,"level_db":-51.6,"vara":false},"snr":18.3,"state":"linked","t":1797060506.271214,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+event: light
+data: {"dir":"rx","light":"BREAK","name":"BREAK","red":false,"secs":0.3,"t":1797060506.368968,"type":"light"}
+
+
+
+event: log
+data: {"dir":"<","t":1797060506.449819,"text":"BUFFER 0","type":"log"}
+
+event: log
+data: {"dir":"<","t":1797060506.449819,"text":"PTT ON","type":"log"}
+
+event: light
+data: {"dir":"tx","light":"ACK","name":"GO","red":false,"secs":0.3,"t":1797060506.4498975,"type":"light"}
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4512051202072,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-65.80958881146098,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.687304561818337,"out_rms_db":-18.969407559371835,"peak_db":-30.17967785420972,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.4,"level_db":-50.1,"vara":false},"snr":18.3,"state":"linked","t":1797060506.525684,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+event: log
+data: {"dir":"<","t":1797060506.7503746,"text":"PTT OFF","type":"log"}
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.45689790722388,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.31781627615253,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.67300479255805,"out_rms_db":-16.455352435009807,"peak_db":-56.32959861247399,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.5,"level_db":-88.3,"vara":false},"snr":18.3,"state":"linked","t":1797060506.7792995,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.47553219796086,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.22235995855625,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-57.05384206556288,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.9,"level_db":-87.8,"vara":false},"snr":18.3,"state":"linked","t":1797060507.0330012,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: system
+data: {"cb_max_ms":0.13,"cpu_pct":4.6,"cpu_sys_pct":34.0,"cpus":8,"every":2.0,"in_lost":0,"in_lost_1m":0,"late":0,"late_1m":0,"mem_total_mb":12173.6,"mem_used_mb":9118.1,"os":"windows","out_lost":0,"out_lost_1m":0,"rss_mb":100.1,"rx_lag_max_s":0.01,"rx_lag_s":0.01,"t":1797060507.0834408,"type":"system","unavailable":{"underruns":"this sound backend does not report underruns (a device failure shows as a restart)"},"underruns":null,"underruns_1m":null}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.48396954686307,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-65.60204622771775,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-53.918119988356985,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-85.2,"level_db":-85.4,"vara":false},"snr":18.3,"state":"linked","t":1797060507.287158,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+event: light
+data: {"dir":"rx","light":"IDLE","name":"IDLE","red":false,"secs":0.3,"t":1797060507.5098033,"type":"light"}
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.48234023270257,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-63.70882710494128,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-38.57725260575926,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.9,"level_db":-49.9,"vara":false},"snr":18.3,"state":"linked","t":1797060507.540755,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: log
+data: {"dir":"<","t":1797060507.5880888,"text":"PTT ON","type":"log"}
+
+event: light
+data: {"dir":"tx","light":"ACK","name":"NOTRAFFIC","red":false,"secs":0.3,"t":1797060507.5882406,"type":"light"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.48228115577821,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.33187925722562,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.687304561818337,"out_rms_db":-15.016668829937313,"peak_db":-30.300317149607988,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.9,"level_db":null,"vara":false},"snr":18.3,"state":"linked","t":1797060507.7945325,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+event: log
+data: {"dir":"<","t":1797060507.889351,"text":"PTT OFF","type":"log"}
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4794761326375,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-67.48004096540707,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.933482064561181,"out_rms_db":-24.21722005645244,"peak_db":-56.86704154048001,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-84.8,"level_db":-87.6,"vara":false},"snr":18.3,"state":"linked","t":1797060508.0477598,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4824879267714,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-67.202021332457,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-51.224148510407865,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-85.0,"level_db":-86.3,"vara":false},"snr":18.3,"state":"linked","t":1797060508.3005233,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4824879267714,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-49.323035124681496,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-39.52747672333883,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-85.3,"level_db":-51.7,"vara":false},"snr":18.3,"state":"linked","t":1797060508.5546846,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+event: light
+data: {"dir":"rx","light":"BREAK","name":"BREAK","red":false,"secs":0.3,"t":1797060508.648977,"type":"light"}
+
+
+
+event: log
+data: {"dir":"<","t":1797060508.7295287,"text":"PTT ON","type":"log"}
+
+event: light
+data: {"dir":"tx","light":"ACK","name":"GO","red":false,"secs":0.3,"t":1797060508.7296178,"type":"light"}
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4824879267714,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-65.52977116826918,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.687304561818337,"out_rms_db":-18.50345121595104,"peak_db":-31.82341297795673,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-85.3,"level_db":-49.6,"vara":false},"snr":18.3,"state":"linked","t":1797060508.8080459,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+event: log
+data: {"dir":"<","t":1797060509.0304177,"text":"PTT OFF","type":"log"}
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.48435050877373,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.41442138060994,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.67300479255805,"out_rms_db":-16.458427887620356,"peak_db":-56.505077098624085,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-85.4,"level_db":-90.2,"vara":false},"snr":18.3,"state":"linked","t":1797060509.0616465,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: system
+data: {"cb_max_ms":0.04,"cpu_pct":6.2,"cpu_sys_pct":31.6,"cpus":8,"every":2.0,"in_lost":0,"in_lost_1m":0,"late":0,"late_1m":0,"mem_total_mb":12173.6,"mem_used_mb":9104.6,"os":"windows","out_lost":0,"out_lost_1m":0,"rss_mb":100.1,"rx_lag_max_s":0.01,"rx_lag_s":0.01,"t":1797060509.112239,"type":"system","unavailable":{"underruns":"this sound backend does not report underruns (a device failure shows as a restart)"},"underruns":null,"underruns_1m":null}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.5045146562944,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.6136706847091,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-57.24474842368749,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-85.7,"level_db":-87.6,"vara":false},"snr":18.3,"state":"linked","t":1797060509.315434,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.51104836247636,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-67.31365333332401,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-50.939339728115655,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-86.1,"level_db":-85.4,"vara":false},"snr":18.3,"state":"linked","t":1797060509.5686686,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4824879267714,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-47.53606608027076,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-38.3113372577206,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":false,"energy":false,"floor_db":-86.2,"level_db":-49.3,"vara":false},"snr":18.3,"state":"linked","t":1797060509.8235712,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+
+
+event: light
+data: {"dir":"rx","light":"DATA","name":"data","red":false,"secs":0.5,"t":1797060510.009193,"type":"light"}
+
+event: constellation
+data: {"bits":2,"family":"OFDM","ideal":[[1.0,0.0],[0.0,1.0],[0.0,-1.0],[-1.0,0.0]],"level":1,"points":[[1.7999999523162842,-0.15135890245437622],[-0.14583717286586761,-1.7999999523162842],[-1.7999999523162842,0.16883763670921326],[0.13644853234291077,-1.7999999523162842],[-1.7999999523162842,-0.0558733232319355],[-1.7999999523162842,-0.20815253257751465],[-0.02726656012237072,1.002997875213623],[-0.0768953487277031,-1.2083055973052979],[0.03031773678958416,-1.267627239227295],[-0.8118160963058472,-0.04069995507597923],[-0.7585671544075012,-0.017154565081000328],[-0.025318598374724388,0.8027331829071045],[-0.3501116633415222,0.02595265954732895],[0.0017252614488825202,-0.511670708656311],[-0.008233524858951569,-0.5237557291984558],[-0.23500695824623108,0.004477594513446093],[0.007363621611148119,-0.3700372278690338],[-0.3544906675815582,-0.007210888899862766],[-0.019334083423018456,0.19948258996009827],[-0.2615898847579956,0.007088829763233662],[-0.24164363741874695,0.0071738772094249725],[0.15402275323867798,0.004526211880147457],[0.1885470300912857,0.007593001704663038],[0.18408383429050446,0.0011524928268045187],[0.005287463776767254,-0.10570699721574783],[0.1447741836309433,0.0012596435844898224],[-0.15180541574954987,0.004377532750368118],[0.004262780770659447,-0.07902294397354126],[-0.0026329613756388426,0.10822676122188568],[0.007695294916629791,0.10231447964906693],[-0.06022018566727638,0.00595209002494812],[-0.07962195575237274,-0.004319071304053068],[-0.0002737092145252973,0.0771176889538765],[-0.0026262393221259117,0.04734521359205246],[-0.004179178271442652,-0.05743619427084923],[-0.0028027102816849947,0.057131897658109665],[0.00040469728992320597,0.04241343215107918],[-0.0007674855296500027,0.042989976704120636],[-0.0020452283788472414,-0.04213999584317207],[0.0035657293628901243,-0.019487906247377396],[-0.002606524620205164,0.027192549780011177],[0.0016304817982017994,0.026609569787979126]],"t":1797060510.009215,"type":"constellation"}
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.4824879267714,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-64.24075299169797,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-200.0,"out_rms_db":-200.0,"peak_db":-38.26779887263511,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":334,"sense":{"busy":true,"energy":false,"floor_db":-86.2,"level_db":-50.1,"vara":true},"snr":18.3,"state":"linked","t":1797060510.075561,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+event: log
+data: {"dir":"<","t":1797060510.0956755,"text":"SN 15.9","type":"log"}
+
+event: log
+data: {"dir":"<","t":1797060510.0956755,"text":"BITRATE (1)  566 bps RX","type":"log"}
+
+event: log
+data: {"dir":"<","t":1797060510.0956755,"text":"PTT ON","type":"log"}
+
+event: light
+data: {"dir":"tx","light":"ACK","name":"BREAK","red":false,"secs":0.3,"t":1797060510.0958056,"type":"light"}
+
+
+
+
+
+event: log
+data: {"dir":"D<","t":1797060510.2913356,"text":"3 46510d","type":"log"}
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.48490503579526,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-65.728446178606,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-6.687304561818337,"out_rms_db":-14.460462858091363,"peak_db":-30.352537084279852,"peer":"4I1JKA-10","ptt":true,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":337,"sense":{"busy":false,"energy":false,"floor_db":-86.2,"level_db":null,"vara":false},"snr":15.9,"state":"linked","t":1797060510.329213,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}
+
+
+event: log
+data: {"dir":"<","t":1797060510.3970368,"text":"PTT OFF","type":"log"}
+
+
+
+
+
+event: status
+data: {"amp":null,"audio_ok":true,"bitrate_rx":"(1)  566 bps RX","bitrate_tx":"(1)  566 bps TX","buffer":0,"busy":true,"bw":2300,"chat":false,"cmd_client":true,"cmd_peer":"127.0.0.1:54086","compression":"TEXT","data_client":true,"data_peer":"127.0.0.1:54087","drive":-5,"faults":[],"floor_db":-77.51278076575484,"fm_busy":"normal","fm_bw":"narrow","input_alive":true,"input_gain_db":0.0,"kiss_clients":0,"kiss_peers":[],"level_db":-66.399721188147,"link_t0":1797060479.7109177,"listen":true,"mode":"fm","mycalls":["DW1IRF"],"offset_frames":null,"offset_hz":null,"offset_n":null,"offset_peer":null,"offset_spread_hz":null,"out_peak_db":-7.287468264340744,"out_rms_db":-32.08486557749047,"peak_db":-57.63962958760263,"peer":"4I1JKA-10","ptt":false,"ptt_method":"cm108","ptt_test":false,"rig":null,"rx_bytes":337,"sense":{"busy":false,"energy":false,"floor_db":-86.4,"level_db":-87.4,"vara":false},"snr":15.9,"state":"linked","t":1797060510.5824718,"table_set":"pre2027","tuning":false,"tx_bytes":8969,"type":"status"}

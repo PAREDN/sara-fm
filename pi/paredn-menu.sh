@@ -257,6 +257,9 @@ sync_part() {   # sync_part SOURCE DEST NAME -- prints the dir to install from
     want="$(part_version "$src" 2>/dev/null)"
     if [ -n "$have" ] && [ -n "$want" ] && [ "$have" != "$want" ] &&
        [ "$(printf '%s\n%s\n' "$have" "$want" | sort -V | tail -1)" = "$have" ]; then
+        # 0.9.243, field (DW3IRF): sync_part runs inside $( ), so whiptail's screen
+        # went into the captured path ("cd: ...: File name too long") -- the
+        # question is drawn on stderr (the terminal), not into the capture
         ui_yesno "$name on this station is NEWER than the one about to be installed.
 
     installed   $have   ($dest)
@@ -266,7 +269,7 @@ This menu installs from its own folder, so a part you unzipped straight
 into place is about to be replaced by the older one that came with this
 bundle.
 
-Go back to $want anyway?" || { printf '%s' "$dest"; return 1; }
+Go back to $want anyway?" >&2 || { printf '%s' "$dest"; return 1; }
     fi
     mkdir -p "$dest" || return 1
     # Over the top: the bundle carries no settings or address book, so an
@@ -721,7 +724,11 @@ if [ "${PAREDN_HANDOVER_INSTALL:-0}" = 1 ]; then
     if [ -n "$_wm_src" ] && [ -d "$_wm_src" ]; then
         _wm_new="$(webmail_version "$_wm_src")"
         _wm_now="$(webmail_version "$HOME/paredn-webmail")"
-        if [ -n "$_wm_new" ] && [ "$_wm_new" != "$_wm_now" ]; then
+        # 0.9.243, field (DW3IRF): only a NEWER one. A bundle without a webmail left
+        # an old bundle's 1.21.0 in ~/paredn-station, and "different" offered to
+        # put it over the station's 1.32.0.
+        if [ -n "$_wm_new" ] && [ "$_wm_new" != "$_wm_now" ] &&
+           [ "$(printf '%s\n%s\n' "${_wm_now:-0}" "$_wm_new" | sort -V | tail -1)" = "$_wm_new" ]; then
             wdir="$(sync_part "$_wm_src" "$HOME/paredn-webmail" "PAREDN Webmail")" &&
                 run_visible "PAREDN Webmail ${_wm_now:-none} -> $_wm_new" \
                     bash -c "cd '$wdir' && PAREDN_BUNDLE=1 bash linux/install.sh"

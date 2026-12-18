@@ -12,6 +12,21 @@ Each source answers with JSON: GitHub's release format ("tag_name",
 on another web site. The first source that answers wins.
 
 Note: the GitHub API only answers for a PUBLIC repository.
+
+v0.9.234 (DW1IRF): "just upload the latest version on our dx1prd.org website
+and then SARA FM ... provide a download link in the app". dx1prd.org is asked
+first, for a small file kept next to the installer:
+
+    https://dx1prd.org/downloads/sara-fm/latest.json
+    {"version": "0.9.234",
+     "url": "https://dx1prd.org/downloads/sara-fm/SARA-FM-Setup-0.9.234.exe",
+     "notes": "VARA FM on the Raspberry Pi; webmail SARA/VARA switch"}
+
+"url" is what the link in SARA FM opens: the installer itself (the browser
+downloads it) or a page. Only an https link on dx1prd.org or github.com is
+followed. Anything else -- a typo, or a file someone changed -- opens the
+downloads page instead, so the app never sends a volunteer to a stranger's
+download.
 """
 from __future__ import annotations
 
@@ -20,8 +35,30 @@ import re
 import urllib.request
 
 REPO = "PAREDN/sara-fm"
-RELEASES_PAGE = f"https://github.com/{REPO}/releases"
-SOURCES = [f"https://api.github.com/repos/{REPO}/releases/latest"]
+DOWNLOAD_PAGE = "https://dx1prd.org/downloads/sara-fm/"
+RELEASES_PAGE = DOWNLOAD_PAGE          # where "Downloads:" and a bad link point
+SOURCES = [DOWNLOAD_PAGE + "latest.json",
+           f"https://api.github.com/repos/{REPO}/releases/latest"]
+TRUSTED_HOSTS = ("dx1prd.org", "github.com")
+
+
+class Answer(tuple):
+    """(version, url) -- compares as the pair; .notes holds the file's short note."""
+    def __new__(cls, version, url, notes=""):
+        obj = super().__new__(cls, (version, url))
+        obj.notes = notes
+        return obj
+
+
+def trusted(url: str) -> bool:
+    """An https link on dx1prd.org or github.com (or a name under them)."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(str(url))
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in TRUSTED_HOSTS)
 
 
 def parse(v: str) -> tuple:
@@ -52,7 +89,11 @@ def read_answer(data: dict):
     ver = data.get("tag_name") or data.get("version")
     if not ver or not parse(str(ver)):
         return None
-    return str(ver), str(data.get("html_url") or data.get("url") or RELEASES_PAGE)
+    url = str(data.get("html_url") or data.get("url") or RELEASES_PAGE)
+    if not trusted(url):
+        url = RELEASES_PAGE
+    notes = data.get("notes") if isinstance(data.get("notes"), str) else ""
+    return Answer(str(ver), url, " ".join(notes.split())[:200])
 
 
 def latest(timeout: float = 8.0, sources=None, opener=None):

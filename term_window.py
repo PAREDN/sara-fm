@@ -14,15 +14,13 @@ from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
 import ax25_term
-
-SETTINGS_FILE = "sara_pp_terminal.json"
-DEFAULT_SSID = 7
-MAX_TARGETS = 15
-
-
-def default_call(station_call: str) -> str:
-    base = ax25_term.split_call(station_call or "")[0] if station_call else ""
-    return f"{base}-{DEFAULT_SSID}" if base else ""
+# v0.9.192: the parts that are not widgets moved to term_core, so the phone
+# page can use them -- importing this file needs tkinter, which a headless
+# Raspberry Pi does not have. Imported rather than duplicated: two copies of
+# a rule drift, as the webmail's photo-shrink ladder did while both files
+# carried a comment saying they were identical on purpose.
+from term_core import (SETTINGS_FILE, DEFAULT_SSID, MAX_TARGETS,
+                       default_call, parse_target)
 
 
 class TerminalWindow(tk.Toplevel):
@@ -124,22 +122,7 @@ class TerminalWindow(tk.Toplevel):
                             ax25_term.DISCONNECTING: "Disconnecting ..."}.get(s, "Not connected"))
 
     # ── actions ──
-    @staticmethod
-    def parse_target(text: str):
-        """'DX1PRD-12' or 'DX1PRD-12 via DW1IRF[,DX1FLR]' -> (call, [digis]) or None."""
-        parts = text.replace(",", " ").upper().split()
-        if not parts:
-            return None
-        call, digis = parts[0], []
-        if len(parts) > 1:
-            if parts[1] not in ("VIA", "V"):
-                return None
-            digis = parts[2:]
-            if not digis or len(digis) > 2:
-                return None
-        if not all(ax25_term.valid_call(c) for c in [call] + digis):
-            return None
-        return ax25_term.norm(call), [ax25_term.norm(d) for d in digis]
+    parse_target = staticmethod(parse_target)      # v0.9.192: from term_core
 
     def connect(self):
         if self.session and self.session.state != ax25_term.DISCONNECTED:
