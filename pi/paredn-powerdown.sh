@@ -23,6 +23,17 @@
 set -u
 
 ACTION="${1:-shutdown}"
+
+# 0.9.245: get out of the caller's service first. The webmail and SARA FM's
+# page both start this from inside their own systemd service, and
+# `systemctl stop` of that service (below) kills EVERY process in it --
+# this script included -- so the run would end there: LinBPQ and SARA FM
+# stopped, no sync, no reboot. Re-run as a transient unit of its own, so
+# stopping the caller no longer reaches it. Already root here (sudo).
+if [ -z "${PAREDN_POWERDOWN_DETACHED:-}" ] && command -v systemd-run >/dev/null 2>&1; then
+    exec systemd-run --quiet --collect --unit="paredn-powerdown-$$" \
+        --setenv=PAREDN_POWERDOWN_DETACHED=1 "$(readlink -f "$0")" "$ACTION"
+fi
 LOG=/var/log/paredn-powerdown.log
 exec >>"$LOG" 2>&1 || exec >/dev/null 2>&1
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') $ACTION requested ==="

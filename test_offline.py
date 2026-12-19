@@ -10797,6 +10797,29 @@ if __name__ == "__main__":
               r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
     except Exception as ex:
         check("Automatic TX level (test_level_loop.py)", False, str(ex))
+    try:                                                   # v0.9.245
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_pi_guards.py")],
+                           capture_output=True, text=True, timeout=120,
+                           cwd=os.path.dirname(os.path.abspath(__file__)))
+        tail = (r.stdout or "").strip().splitlines()
+        check("Pi VARA settings guards (test_pi_guards.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Pi VARA settings guards (test_pi_guards.py)", False, str(ex))
+    try:                                                   # v0.9.245
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "test_power_buttons.py")],
+                           capture_output=True, text=True, timeout=120)
+        tail = (r.stdout or "").strip().splitlines()
+        check("Restart / Reboot buttons (test_power_buttons.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Restart / Reboot buttons (test_power_buttons.py)", False, str(ex))
     try:                                                   # v0.9.243
         import subprocess
         r = subprocess.run([sys.executable,

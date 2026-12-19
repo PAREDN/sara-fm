@@ -138,6 +138,114 @@ def _lamp(l):
         return False
 
 
+# v0.9.245 (DW1IRF): "Can we add a reboot or restart button on the sara fm pi
+# so we don't have to go to the pi cmd prompt to do it".
+#
+# Restart SARA FM needs no privileges: under systemd (sara-fm.service,
+# Restart=on-failure) the program closes cleanly and exits with
+# EXIT_RESTART, and systemd starts it again 5 s later. Not under systemd
+# (started by hand) there is nothing to bring it back, so the page restarts
+# the sound card, PTT and KISS port in place instead.
+#
+# Reboot the Pi goes through the same narrow sudo rule as the webmail's
+# Restart button: one script (paredn-powerdown), fixed arguments, `sudo -n`
+# so a missing rule fails at once instead of waiting at a password prompt.
+EXIT_RESTART = 75
+
+
+def drive_ok(val) -> bool:
+    """v0.9.245 (DW3IRF saved "10" for -10): VerityRF's drive is -30..0 dB."""
+    try:
+        return -30 <= float(val) <= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def pi_warnings(app, platform=None) -> list:
+    """v0.9.245: the settings that silently break VARA on a Pi, shown on the
+    page for as long as they stay that way (DW3IRF lost VARA to each one)."""
+    import sys as _sys
+    if not str(platform or _sys.platform).startswith("linux"):
+        return []
+    def get(name, default):
+        v = getattr(app, name, None)
+        try:
+            return v.get() if v is not None else default
+        except Exception:
+            return default
+    out = []
+    mode = str(get("modem_mode_var", ""))
+    if mode.startswith("SARA") and "Auto" not in mode:
+        return out
+    if not get("vara_use_sara_var", True):
+        out.append("\"Use SARA FM's sound card and PTT for VerityRF\" is off: on this Pi VerityRF then has no "
+                   "sound card, and VARA Ping and VARA sessions cannot transmit. Tick it in Setup and save.")
+    if mode.startswith("Auto") and not get("vara_on_call_var", True):
+        out.append("\"Start VerityRF only when LinBPQ makes a VARA call\" is off: VerityRF then holds the "
+                   "RA-Board whenever LinBPQ is connected, and SARA FM cannot key the radio. Tick it in Setup "
+                   "and save.")
+    if not drive_ok(get("vara_drive_var", "-18")):
+        out.append(f"VARA drive level is {get('vara_drive_var', '')!s}: it must be -30 to 0 dB (e.g. -18), or "
+                   "VerityRF is not started. Fix it in Setup and save.")
+    return out
+POWERDOWN = "/usr/local/sbin/paredn-powerdown"
+
+
+def under_systemd() -> bool:
+    return bool(os.environ.get("INVOCATION_ID"))
+
+
+class PowerCheck:
+    """Can this station reboot from the page? Asks sudo itself (sudo -n -l),
+    off the web thread, and does not cache a NO for long: the rule may be
+    installed while SARA FM is running."""
+    RETRY_S = 60
+
+    def __init__(self, run=None, clock=time.time):
+        self._run = run or self._sudo_list
+        self._clock = clock
+        self._ok = None
+        self._at = 0.0
+        self._busy = False
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _sudo_list() -> bool:
+        import subprocess
+        if not os.path.exists(POWERDOWN):
+            return False
+        try:
+            r = subprocess.run(["sudo", "-n", "-l", POWERDOWN, "reboot"], capture_output=True, timeout=4)
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    def allowed(self) -> bool:
+        with self._lock:
+            stale = self._ok is None or (not self._ok and self._clock() - self._at > self.RETRY_S)
+            if stale and not self._busy:
+                self._busy = True
+                threading.Thread(target=self._check, daemon=True, name="power-check").start()
+            return bool(self._ok)
+
+    def _check(self):
+        ok = bool(self._run())
+        with self._lock:
+            self._ok, self._at, self._busy = ok, self._clock(), False
+
+
+def reboot_pi(popen=None) -> str:
+    """Start the clean reboot, detached. Returns '' or why it could not start."""
+    import subprocess
+    popen = popen or subprocess.Popen
+    try:
+        popen(["sudo", "-n", POWERDOWN, "reboot"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, start_new_session=True)
+        return ""
+    except Exception as e:
+        return str(e)
+
+
 class WebUI:
     def __init__(self, app, port: int = DEFAULT_PORT, allow: str = "private", headless: bool = False,
                  mail_port: int | None = None):
@@ -158,6 +266,7 @@ class WebUI:
         self._actions = queue.Queue()
         self._server = None
         self.url = ""
+        self._power = PowerCheck() if __import__("sys").platform.startswith("linux") else None
 
     # ── wiring into the app (main thread) ────────────────────────────
     def start(self):
@@ -337,6 +446,11 @@ class WebUI:
             "term": self._term_snapshot(),
             "notices": notices,
             "headless": self.headless,
+            "warnings": pi_warnings(a),
+            "report_seq": getattr(self, "_report_seq", 0),
+            "report_error": getattr(self, "_report_error", ""),
+            "power": {"restart": True, "service": under_systemd(),
+                      "reboot": bool(self._power and self._power.allowed())},
             "window_shown": self._window_shown(),
             "platform": __import__("sys").platform,
             "mail_port": self.mail_port,
@@ -568,9 +682,14 @@ class WebUI:
             try:
                 import sara_pingpong
                 self._report_path = a.write_report(os.path.join(sara_pingpong.app_dir(), "logs"))
+                self._report_error = ""
             except Exception as ex:
                 self._report_path = None
+                self._report_error = str(ex)
                 a._log(f"Could not save the report: {ex}")
+            # v0.9.245: the page waits for this to move before it shows the link
+            # (a fixed 1.2 s gave "report.htm - File wasn't available" on a busy Pi)
+            self._report_seq = getattr(self, "_report_seq", 0) + 1
         elif name == "record":
             # v0.9.127: record the received audio from the phone page. The
             # desktop has had this on the Logs menu since v0.9.47, but a
@@ -610,6 +729,24 @@ class WebUI:
         elif name == "quit":
             a._log("SARA FM closed from the web page.")
             a.after(300, a.destroy)
+        elif name == "restart_app":                # v0.9.245
+            if under_systemd():
+                a._log("Restart from the web page: SARA FM closes and the system starts it again "
+                       "in a few seconds.")
+                a._exit_code = EXIT_RESTART
+                a.after(300, a.destroy)
+            else:
+                a._restart(why="Restart from the web page")
+        elif name == "reboot_pi":                  # v0.9.245
+            if not (self._power and self._power.allowed()):
+                a._log("Reboot: this Pi is not set up to reboot from the page (the paredn-powerdown "
+                       "sudo rule is missing). Run the installer again, or use the menu over SSH.")
+            else:
+                a._log("Reboot from the web page: LinBPQ stops first, then SARA FM and the webmail, "
+                       "then the Pi restarts. The page comes back in about a minute.")
+                why = reboot_pi()
+                if why:
+                    a._log(f"Reboot could not start: {why}")
         elif name == "dismiss":
             with self._lock:
                 self._notices.clear()
@@ -641,6 +778,10 @@ class WebUI:
                         continue
             if key == "callsign":
                 val = val.strip().upper()
+            if key == "vara_drive" and not drive_ok(val):          # v0.9.245
+                a._log(f"VARA drive level {val!r} not saved: it must be -30 to 0 dB (e.g. -18). "
+                       f"Kept {var.get()}.")
+                continue
             var.set(val)
             changed.append(key)
         if "ptt" in changed and hasattr(a, "_on_ptt_method_change"):
@@ -774,7 +915,7 @@ ACTIONS = {"start", "stop", "drop_link", "ping", "version", "tune", "tune_tx", "
            "term_connect", "term_disconnect", "term_send",
            "set", "levels", "refresh_devices", "test_ptt", "save_report", "record", "chat_send",
            "chat_net", "chat_read", "dismiss", "show_window", "hide_window", "quit",
-           "check_verityrf", "vara_ping", "vara_tune"}
+           "check_verityrf", "vara_ping", "vara_tune", "restart_app", "reboot_pi"}
 
 
 PAGE = r"""<!doctype html>
@@ -951,6 +1092,9 @@ max-height:60vh;overflow:auto}
  has the radio: SARA FM's own modem, Chat, Terminal and Ping are off.</p>
  <div class="btns" id="winbtns" hidden style="margin-top:8px"><button id="b-win"></button>
  <button id="b-quit" class="stop">Close SARA FM</button></div>
+ <div class="btns" id="pibtns" hidden style="margin-top:8px"><button id="b-restart">Restart SARA FM</button>
+ <button id="b-reboot" class="stop" hidden>Reboot the Pi</button></div>
+ <p class="hint" id="pihint" hidden></p>
  <p class="hint" id="winhint" hidden>On a slow PC, hiding the SARA FM window saves the most CPU: run it from this page instead.</p>
 </section>
 </div>
@@ -979,8 +1123,11 @@ $('b-record').onclick=async()=>{const n=$('rec-note');
  n.textContent='recording - have the other station transmit now...';
  await act('record',{seconds:60});};
 $('b-report').onclick=async()=>{const n=$('report-note');n.textContent='saving...';
- await act('save_report');setTimeout(()=>{n.innerHTML='<a href="/report" download>download the report</a>'
- +' - send this file for a test report';},1200);};
+ const before=S?S.report_seq:0;await act('save_report');
+ for(let i=0;i<60;i++){await new Promise(r=>setTimeout(r,500));await poll();if(S&&S.report_seq!==before)break;}
+ if(!S||S.report_seq===before){n.textContent='the report is taking long -- press Save report again';return;}
+ if(S.report_error){n.textContent='could not save the report: '+S.report_error;return;}
+ n.innerHTML='<a href="/report" download>download the report</a> - send this file for a test report';};
 document.querySelectorAll('[role=tab]').forEach(t=>t.onclick=()=>{document.querySelectorAll('[role=tab]').forEach(x=>x.setAttribute('aria-selected',x===t));
  ['radio','chat','term','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);});
 // v0.9.111: the Ping window's picture, drawn as SVG so it works on a phone.
@@ -1084,10 +1231,17 @@ function render(){const s=S;if(!s)return;
   else if(s.rec.ready&&!rn.dataset.done){rn.dataset.done='1';
    rn.innerHTML='<a href="/recording" download>download the recording</a> - send this file for a look at the audio';}}
  $('tlevels').textContent=s.target_levels||'';
- $('notices').innerHTML=s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
+ $('notices').innerHTML=(s.warnings||[]).map(w=>`<div class="notice warning">${esc(w)}</div>`).join('')+s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
  renderChat();renderTerm();if(!setupBuilt)buildSetup(false);
  const wb=s.platform==='win32';$('winbtns').hidden=!wb;$('winhint').hidden=!wb;
- if(wb){$('b-win').textContent=s.window_shown?'Hide window on the PC':'Show window on the PC';}}
+ if(wb){$('b-win').textContent=s.window_shown?'Hide window on the PC':'Show window on the PC';}
+ const pw=s.power||{},lx=String(s.platform||'').startsWith('linux');$('pibtns').hidden=!lx;$('pihint').hidden=!lx;
+ if(lx){$('b-reboot').hidden=!pw.reboot;if(!powerSent)$('pihint').textContent=(pw.service?'Restart SARA FM closes it and starts it again (about 15 s). ':'Restart SARA FM restarts the sound card, PTT and KISS port. ')
+  +(pw.reboot?'Reboot the Pi stops LinBPQ and the webmail cleanly first.':'Reboot is not set up on this Pi: run the installer again to add it.');}}
+// v0.9.245: Restart SARA FM / Reboot the Pi. The page goes quiet while it
+// happens; poll() keeps trying and the page fills in again on its own.
+var powerSent=false;
+function powerNote(t){powerSent=true;$('pihint').textContent=t;setTimeout(()=>{powerSent=false;},120000);}
 // v0.9.192: the SARA Terminal. The output box is only rewritten when the
 // line count changes -- rebuilding it every poll would fight the operator's
 // scrolling and lose a selection mid-drag on a phone.
@@ -1157,8 +1311,12 @@ function buildSetup(force){if(!S||(setupBuilt&&!force))return;const st=S.setting
   if(t==='check')return `<label><input type="checkbox" id="f-${k}"${v?' checked':''}> ${l}</label>`;
   return `<label for="f-${k}">${l}</label><input type="${t}" id="f-${k}" value="${esc(v)}">`;}).join('');
  const dl=op.serial_port||[];if(dl.length&&$('f-serial_port'))$('f-serial_port').setAttribute('placeholder',dl.join(', '));setupBuilt=true;}
-$('b-save').onclick=()=>{const out={};FIELDS.forEach(([k,,t])=>{const el=$('f-'+k);if(!el)return;out[k]=t==='check'?el.checked:el.value;});act('set',{settings:out});setTimeout(()=>{setupBuilt=false;},800);};
+$('b-save').onclick=()=>{const out={};FIELDS.forEach(([k,,t])=>{const el=$('f-'+k);if(!el)return;out[k]=t==='check'?el.checked:el.value;});
+ if('vara_drive' in out){const d=Number(out.vara_drive);if(String(out.vara_drive).trim()===''||!(d>=-30&&d<=0)){alert('VARA drive level must be -30 to 0 dB, with the minus sign (e.g. -18).');return;}}
+ act('set',{settings:out});setTimeout(()=>{setupBuilt=false;},800);};
 $('b-win').onclick=()=>act(S&&S.window_shown?'hide_window':'show_window');
+$('b-restart').onclick=()=>{if(confirm('Restart SARA FM? A Winlink session under way will be cut off.')){act('restart_app');powerNote('Restarting SARA FM -- this page comes back in about 15 seconds.');}};
+$('b-reboot').onclick=()=>{if(confirm('Reboot the Pi? LinBPQ, SARA FM and the webmail all stop, and the radio is off the air for about a minute.')){act('reboot_pi');powerNote('Rebooting the Pi -- this page comes back in about a minute.');}};
 $('b-quit').onclick=()=>{if(confirm('Close SARA FM on the PC? The radio goes off the air.'))act('quit');};
 async function poll(){try{const r=await fetch('/api/state');S=await r.json();render();}catch(e){$('conn').textContent='no connection to SARA FM';}}
 async function pollLog(){try{const r=await fetch('/api/log?since='+logSince);const j=await r.json();if(j.lines.length){const box=$('log');const atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-20;

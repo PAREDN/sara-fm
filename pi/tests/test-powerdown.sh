@@ -26,13 +26,35 @@ STUB
 printf '#!/bin/bash\necho sync >> "$ORDER"\n' > "$T/bin/sync"
 printf '#!/bin/bash\necho "sleep $1" >> "$ORDER"\n' > "$T/bin/sleep"
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/date"
+# 0.9.245: systemd-run records that the script left its caller's service,
+# then runs it the way systemd would (the env it was given, no caller).
+cat > "$T/bin/systemd-run" <<'STUB'
+#!/bin/bash
+echo "systemd-run $*" >> "$ORDER"
+env=(); while [ "${1#--}" != "$1" ]; do
+    case "$1" in --setenv=*) env+=("${1#--setenv=}") ;; esac; shift
+done
+exec env "${env[@]}" bash "$@"
+STUB
 chmod +x "$T/bin"/*
 
 run() {   # run() <action>; leaves the recorded calls in $T/order
     ORDER="$T/order"; : > "$ORDER"
     ORDER="$ORDER" PATH="$T/bin:$PATH" bash "$SCRIPT" "$1" >/dev/null 2>&1
-    grep -v '^is-active' "$ORDER" | grep -v '^sleep' | tr '\n' '|'
+    grep -v '^is-active' "$ORDER" | grep -v '^sleep' | { [ "${KEEP_RUN:-}" ] && cat || grep -v '^systemd-run'; } | tr '\n' '|'
 }
+
+echo "== leaving the caller's service first (0.9.245) =="
+# Started from the webmail's or SARA FM's own service, `systemctl stop` of
+# that service would kill this script part way. It must re-run as a unit of
+# its own before it stops anything.
+GOT=$(KEEP_RUN=1 run reboot)
+case "$(printf '%s' "$GOT" | cut -d'|' -f1)" in
+    "systemd-run "*PAREDN_POWERDOWN_DETACHED=1*reboot) ok "it re-runs itself under systemd-run before stopping anything" ;;
+    *) bad "it re-runs itself under systemd-run before stopping anything" "$GOT" ;;
+esac
+N=$(printf '%s' "$GOT" | tr '|' '\n' | grep -c '^systemd-run')
+check "...exactly once (the detached run does not detach again)" "$N" "1"
 
 echo "== powering the station down =="
 

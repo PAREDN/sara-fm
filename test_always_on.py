@@ -215,5 +215,39 @@ ok("the build puts VCRUNTIME140.dll next to verityrf.exe (4F1PUZ-10)",
 iss = open(os.path.join(HERE, "installer", "SARA-FM.iss"), encoding="utf-8").read()
 ok("the installer offers 'Volunteer station, always on'", "always on" in iss and "'always_on'" in iss)
 
+print("\n-- v0.9.244: the Pi on call after a VARA Ping (DW3IRF)")
+D = types.SimpleNamespace
+H = sp.App._door_holds_vara
+ok("no door / nobody on it: VerityRF not held", not H(None) and not H(D(active=False, on_call=True, calling=False)))
+ok("LinBPQ on the door on call, no call: not held (VerityRF stops after the ping)",
+   not H(D(active=True, on_call=True, calling=False)))
+ok("...a call under way: held", H(D(active=True, on_call=True, calling=True)))
+ok("Windows Auto, Winlink Express's VARA session on the door: held", H(D(active=True, on_call=False, calling=False)))
+calls = []
+fake_srv = object()
+sp_app = types.SimpleNamespace(_side_ping=None, vara=types.SimpleNamespace(live=None), _vping=None,
+                               _vara_ptt_srv=fake_srv, engine=None, bridge=None, _log=logs.append)
+orig = (sp.App._stop_ptt_server, sp.App._start_ptt_server)
+sp.App._stop_ptt_server = lambda self: (calls.append("stop"), setattr(self, "_vara_ptt_srv", None))
+sp.App._start_ptt_server = lambda self: (calls.append("start"), setattr(self, "_vara_ptt_srv", fake_srv))[-1] or True
+
+
+def _connect():
+    calls.append("connect" + ("" if sp_app._vara_ptt_srv is None else " WHILE HELD"))
+    sp_app.engine = types.SimpleNamespace(stop=lambda: calls.append("engine stop"))
+
+
+sp_app._connect = _connect
+sp_app._adopt_stuck_ptt = lambda *a: None
+sp_app._stop_bridge = lambda: None
+try:
+    ok("a SARA ping beside idle VerityRF starts", sp.App._side_ping_start(sp_app))
+    ok("...VerityRF's PTT (holding the RA-Board) is let go before SARA's modem opens it",
+       calls[:2] == ["stop", "connect"], calls)
+    sp.App._side_ping_end(sp_app)
+    ok("...and taken back after SARA's modem stopped", calls[-2:] == ["engine stop", "start"], calls)
+finally:
+    sp.App._stop_ptt_server, sp.App._start_ptt_server = orig
+
 print(f"\n{pas[0]} passed, {len(fail)} failed")
 sys.exit(1 if fail else 0)

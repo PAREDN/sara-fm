@@ -3659,8 +3659,11 @@ class App(tk.Tk):
                 App._vara_error(
                     self, "VARA mode: SARA FM's settings can't be handed to VerityRF",
                     "\n\n".join(problems)
-                    + "\n\nNothing was started. (Or untick \"Use SARA FM's sound card and PTT\" in "
-                      "Settings > Devices > Modem, and VerityRF uses its own settings.)")
+                    + ("\n\nNothing was started. Fix the setting above in Setup and save. (Leave \"Use SARA "
+                       "FM's sound card and PTT\" ticked: on Linux VerityRF has no sound card of its own.)"
+                       if sys.platform.startswith("linux") else
+                       "\n\nNothing was started. (Or untick \"Use SARA FM's sound card and PTT\" in "
+                       "Settings > Devices > Modem, and VerityRF uses its own settings.)"))
                 return False
         elif auto:                             # its own settings, but on the inner port, KISS off
             extra = ["--port", str(self._vara_inner), "--bind", "127.0.0.1", "--kiss", "0"]
@@ -3975,7 +3978,7 @@ class App(tk.Tk):
         if getattr(self, "vara", None) is not None:
             live = getattr(self.vara, "live", None)
             st = live.fresh() if live is not None else None
-            if d is not None and d.active:
+            if App._door_holds_vara(d):
                 # v0.9.205 (K6IRF): through the Winlink session's own connection, while it is idle
                 if st and st.get("state") == "linked":
                     self._log("VARA Ping: the Winlink session is connected over the air -- ping when it "
@@ -4104,6 +4107,11 @@ class App(tk.Tk):
                       "link test instead -- the far station's figures can't be shown. Put PAREDN's verityrf.exe "
                       "in SARA FM's 'verityrf' folder.")
         self._log(vara_ping.result_text(r) + (f"  [VerityRF drive level {drive} dB]" if drive is not None else ""))
+        if not r.get("ok") and time.time() - float(getattr(self, "_vrf_no_audio", 0) or 0) < 120:
+            # v0.9.245 (DW3IRF): it said "busy" when VerityRF had started with no sound card
+            self._log("VARA Ping: VerityRF had no sound card, so it could neither transmit nor hear (that is why "
+                      "it answered 'busy'). " + ("Tick \"Use SARA FM's sound card and PTT\" in Setup and save."
+                      if not App._vara_use_sara(self) else "Check the sound card in Setup > Devices."))
         if not r.get("ok") and "did not answer" in str(r.get("error") or ""):
             self._log(App._vara_no_answer_hint(self, vp.target))                    # v0.9.238
         stats = getattr(self, "_vping_stats", None)
@@ -4136,7 +4144,7 @@ class App(tk.Tk):
         if not temp:
             return
         d = getattr(self, "door", None)
-        if d is not None and d.active:                # a Winlink VARA session came in: it keeps VerityRF
+        if App._door_holds_vara(d):                   # a Winlink VARA session came in: it keeps VerityRF
             return
         if d is not None:
             d.clear_target()
@@ -4213,7 +4221,7 @@ class App(tk.Tk):
         if not temp:
             return
         d = getattr(self, "door", None)
-        if d is not None and d.active:
+        if App._door_holds_vara(d):
             return
         if d is not None:
             d.clear_target()
@@ -4290,6 +4298,15 @@ class App(tk.Tk):
             pass
         self._log(f"{what}: done; SARA FM's own VerityRF for it stopped.")
 
+    @staticmethod
+    def _door_holds_vara(d) -> bool:
+        """A VARA program on the door needs VerityRF kept up. v0.9.244 (DW3IRF): on
+        call, LinBPQ sits on the door all the time, so only a call under way counts --
+        "active" alone kept VerityRF running after a VARA Ping, holding the RA-Board."""
+        if d is None or not d.active:
+            return False
+        return (not getattr(d, "on_call", False)) or bool(getattr(d, "calling", False))
+
     # ── v0.9.219: a SARA FM ping while Auto has VerityRF up (a Winlink VARA FM session) ──
     def _side_ping_start(self) -> bool:
         """Start SARA FM's modem beside VerityRF for one ping, if VerityRF is
@@ -4311,8 +4328,17 @@ class App(tk.Tk):
             return False
         self._log("Ping: VerityRF is idle (the Winlink VARA FM session stays open) -- SARA FM's modem starts "
                   "beside it for this ping, then stops again.")
+        # v0.9.244 (DW3IRF): where SARA FM keys the radio for VerityRF (the Pi), that PTT holds the
+        # RA-Board, and Linux lets one opener have it -- "PTT (CM108): open failed". VerityRF is
+        # idle, so its PTT is let go for the ping and taken back after.
+        self._side_ping_srv = getattr(self, "_vara_ptt_srv", None) is not None
+        if self._side_ping_srv:
+            App._stop_ptt_server(self)
         self._connect()
         if not self.engine:
+            if self._side_ping_srv:
+                self._side_ping_srv = False
+                App._start_ptt_server(self)
             return False
         self._side_ping = True
         return True
@@ -4324,6 +4350,7 @@ class App(tk.Tk):
             return
         self._side_ping = None
         if getattr(self, "vara", None) is None:                # VerityRF left meanwhile: SARA stays
+            self._side_ping_srv = False
             return
         if self.bridge:
             self._stop_bridge()
@@ -4333,6 +4360,9 @@ class App(tk.Tk):
             self.engine = None
             if ptt is not None:
                 self._adopt_stuck_ptt(ptt, "SARA FM's PTT")
+        if getattr(self, "_side_ping_srv", False):              # v0.9.244: VerityRF's PTT back
+            self._side_ping_srv = False
+            App._start_ptt_server(self)
         self._log("Ping done: SARA FM's modem stopped again; VerityRF has the radio for the VARA FM session.")
 
     def _vara_ping_picture(self, r):
@@ -4511,6 +4541,8 @@ class App(tk.Tk):
                     self._log("VerityRF: " + note)
                 if show:
                     self._log("VerityRF: " + line)
+                if "Audio backend failed" in line or "DEGRADED" in line:     # v0.9.245
+                    self._vrf_no_audio = time.time()
                 if ev and ev.get("kind") == "session":
                     # v0.9.208: when we call, VerityRF's activity log names OUR call ("DW1IRF
                     # connected"); the station is the one its status port shows as the peer
@@ -8887,6 +8919,11 @@ def main():
         if "--setup-gateway" in sys.argv:              # v0.9.216: the installer's last page, for a gateway
             app.after(1500, app._verityrf_setup)
         app.mainloop()
+        # v0.9.245: Restart SARA FM from the Pi's web page -- systemd
+        # (Restart=on-failure) starts it again on this exit code.
+        code = int(getattr(app, "_exit_code", 0) or 0)
+        if code:
+            sys.exit(code)
     except Exception:
         # If it fails to start on a remote gateway, leave the error where a
         # volunteer can find it and send it in.

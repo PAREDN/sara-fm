@@ -166,6 +166,94 @@ by `test_offline.py`, including a full software-only round trip
 (KISS frame → OFDM air link → KISS frame again) with no BPQ32, radio,
 or network required to verify the whole chain.
 
+## v0.9.245 — Restart and Reboot buttons on the Pi, and guards for its VARA settings
+
+DW1IRF: "Can we add a reboot or restart button on the sara fm pi so we don't
+have to go to the pi cmd prompt to do it".
+
+Setup tab, Linux only, below the settings buttons:
+
+- **Restart SARA FM.** Under systemd (sara-fm.service) SARA FM closes
+  cleanly -- settings, chat and speed memory saved, VerityRF and the KISS
+  port shut -- and exits with code 75. The unit has Restart=on-failure, so
+  systemd starts it again 5 s later; the page fills in again by itself in
+  about 15 s. No sudo is needed. Started by hand (no systemd to bring it
+  back) the button restarts the sound card, PTT and KISS port in place.
+- **Reboot the Pi.** Runs `sudo -n /usr/local/sbin/paredn-powerdown reboot`,
+  the same narrow sudo rule the webmail's Restart button uses: LinBPQ stops
+  first and closes its message database, then SARA FM and the webmail, a
+  sync, and systemd reboots. The button only shows when `sudo -n -l` says
+  the rule is there (re-asked every 60 s, so installing it later works).
+- Both ask first.
+
+**Found on the way, and fixed: paredn-powerdown could not finish when
+started from a page.** The webmail (and now SARA FM) start it from inside
+their own systemd service. The script then runs `systemctl stop` on that
+same service, and systemd stops a service by killing every process in it --
+the script included. Run from the webmail it would stop LinBPQ and SARA FM
+and die at "stopping paredn-webmail", before the sync and before the power
+off or reboot. From SARA FM's page it would die one step earlier. The
+script now re-runs itself first as a transient unit of its own
+(`systemd-run --unit=paredn-powerdown-<pid>`), which stopping the caller
+cannot reach. Run from the SSH menu it behaves as before. The installer
+puts the new script in place, so the webmail's existing buttons are fixed
+by the same update.
+
+- Tests: test_power_buttons.py (21); pi/tests/test-powerdown.sh gains the
+  detach checks (16).
+
+### Three settings that silently took VARA away from the Pi
+
+All three happened at DW3IRF in two days, each looking like "VARA Ping does
+not transmit" with nothing on the page to say why:
+
+1. **VARA drive level saved as 10** (the minus lost on a phone keyboard).
+   VerityRF takes -30..0, so it was never started -- and the error then
+   advised unticking "Use SARA FM's sound card and PTT".
+2. **That box unticked.** On Linux VerityRF has no sound card of its own:
+   it started "DEGRADED" (no audio), and the ping reported "VerityRF is
+   busy", which sent the search the wrong way.
+3. **"Start VerityRF only when LinBPQ makes a VARA call" (On call) off**,
+   so VerityRF held the RA-Board and SARA FM's PTT failed.
+
+Now:
+- The page refuses a drive outside -30..0 before sending it, and SARA FM
+  refuses it again if it arrives anyway, keeping the old value.
+- On Linux the drive error no longer suggests unticking the box.
+- A Linux station in Auto or VARA mode shows a standing warning at the top
+  of the page for each of the three, for as long as it stays wrong.
+- VerityRF saying it has no sound card is noticed, and a failed VARA Ping
+  then says so (and what to tick) instead of only "busy".
+
+### The report link waits for the report
+
+The phone page showed "download the report" 1.2 s after Save report,
+whether or not it was written; on a busy Pi that gave "report.htm - File
+wasn't available". The page now waits until SARA FM says the report is
+finished (up to 30 s), or shows why it could not be saved.
+
+- Tests: test_pi_guards.py (27).
+
+## v0.9.244 — The Pi on call: VerityRF let go after a VARA Ping
+
+DW3IRF (Pi, 0.9.243): "Could not start SARA FM: PTT (CM108): open failed" on
+the phone page. The log: a VARA Ping to K6IRF at 23:26 started VerityRF; it
+was still running after the ping, and a SARA ping at 23:28 failed to open the
+RA-Board.
+- **VerityRF stops after a VARA Ping or Tune on call.** The ping ended with "a
+  VARA program is on the door -- it keeps VerityRF", but on call LinBPQ sits on
+  the door the whole time; only a call under way needs VerityRF. New
+  App._door_holds_vara: on call, only while calling. Also used to choose the
+  ping "through the open Winlink VARA session", which on call reported "the VARA
+  session's connection is not ready".
+- **A SARA ping beside idle VerityRF lets go of VerityRF's PTT first.** On the
+  Pi, SARA FM keys the radio for VerityRF (its PTT server on 8330) and that
+  holds the RA-Board -- Linux lets one opener have it. The PTT server is
+  stopped while SARA's modem runs for the ping and started again after.
+  (On Windows each program opens the RA-Board itself, which is why 0.9.219
+  never met this.)
+- Tests: test_always_on.py (51).
+
 ## v0.9.243 — Volunteer station, always on: SARA and VARA FM both listening
 
 DW1IRF, 2026-12-17: "a SARA FM version for users where it will work similar to
