@@ -124,6 +124,7 @@ import vara_mode         # v0.9.194: VARA FM through the VerityRF engine
 import gateway_role      # v0.9.216: volunteer station / PAREDN gateway
 import vara_door         # v0.9.199: Auto -- the modem follows the Winlink session
 import vara_ping         # v0.9.203: VARA Ping (a link test through VerityRF)
+import pi_mixer          # v0.9.246: the RA-Board's levels on the Pi
 from audio_io import AudioEngine, list_devices
 from bpq_bridge import BpqBridge
 import ptt as ptt_mod
@@ -1353,6 +1354,57 @@ class App(tk.Tk):
         except Exception:
             pass
         self._log(f"VARA FM: VerityRF stopped ({how or 'done'}).")
+
+    # ── v0.9.246: the RA-Board's mixer levels on the Pi (pi_mixer.py) ──
+    def _mixer(self):
+        m = getattr(self, "_mixer_obj", None)
+        if m is None:
+            m = self._mixer_obj = pi_mixer.Mixer(app_dir())
+        return m
+
+    def _mixer_card(self):
+        try:
+            return pi_mixer.card_of(self.in_dev_var.get())
+        except Exception:
+            return None
+
+    def _mixer_tick(self, at_start: bool = False, again: bool = True):
+        try:
+            card = App._mixer_card(self)
+            if card is not None:
+                res = App._mixer(self).check(card, at_start)
+                App._mixer_note(self, res)
+        except Exception as e:
+            self._log(f"RA-Board levels: could not check them ({e})")
+        if again:
+            self.after(int(pi_mixer.CHECK_S * 1000), lambda: App._mixer_tick(self, False))
+
+    def _mixer_note(self, res: dict):
+        """Keep the latest result for the page; log only when it changes."""
+        self._mixer_state = res
+        key = (res.get("state"), pi_mixer.describe(res.get("live") or {}))
+        if res.get("text") and key != getattr(self, "_mixer_said", None):
+            self._log(res["text"] + ("" if res["state"] in ("ok", "restored") else
+                                     "  (Setup page: 'Put the levels back' or 'Keep these levels'.)"))
+        self._mixer_said = key
+
+    def _mixer_put_back(self):
+        card = App._mixer_card(self)
+        if card is None:
+            self._log("RA-Board levels: no sound card picked in Setup.")
+            return
+        ok, txt = App._mixer(self).put_back(card)
+        self._log(f"RA-Board levels put back: {txt}." if ok else f"RA-Board levels: {txt}.")
+        App._mixer_tick(self, False, again=False)
+
+    def _mixer_keep(self):
+        card = App._mixer_card(self)
+        if card is None:
+            self._log("RA-Board levels: no sound card picked in Setup.")
+            return
+        ok, txt = App._mixer(self).keep(card)
+        self._log(f"RA-Board levels kept as this station's own: {txt}." if ok else f"RA-Board levels: {txt}.")
+        App._mixer_tick(self, False, again=False)
 
     def _poll_gateway(self):
         """v0.9.216: on a gateway, BPQ32's VerityRF: its sessions in the log,
@@ -4048,7 +4100,7 @@ class App(tk.Tk):
         if tune:
             runs = len(next(iter(vp.stats.by_drive.values()), []))
             self._log(f"VARA Tune with {target}: {len(vp.coarse) * vp.per_level} pings, at drive levels "
-                      f"{', '.join(str(d) for d in vp.coarse)} dB -- {target} reports how it hears each one"
+                      f"{', '.join(str(d) for d in vp.coarse)} dB (lower too, if the quietest wins) -- {target} reports how it hears each one"
                       + (f"; added to {runs} earlier run(s) with {target}" if runs else "") + ".")
         else:
             bw = vara_mode.bandwidth(mode)
@@ -4158,6 +4210,8 @@ class App(tk.Tk):
         self._log(vara_ping.tune_text(r))
         for ln in r.get("summary") or []:
             self._log("VARA Auto-Tune " + ln)
+        if r.get("hint"):                                        # v0.9.246
+            self._log(r["hint"])
         w = self._ping_window(open_it=False) if hasattr(self, "_ping_window") else None
         if r.get("ok") or vp.stats.by_drive:
             tunes = getattr(self, "_vtune_stats", None)
@@ -8918,6 +8972,8 @@ def main():
             app.after(20000, app._check_update)        # v0.9.96: quietly, once per start      # quick: Winlink Express connects right after launching it
         if "--setup-gateway" in sys.argv:              # v0.9.216: the installer's last page, for a gateway
             app.after(1500, app._verityrf_setup)
+        if sys.platform.startswith("linux"):           # v0.9.246: the RA-Board's levels
+            app.after(3000, lambda: App._mixer_tick(app, True))
         app.mainloop()
         # v0.9.245: Restart SARA FM from the Pi's web page -- systemd
         # (Restart=on-failure) starts it again on this exit code.

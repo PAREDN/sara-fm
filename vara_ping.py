@@ -341,6 +341,8 @@ class VaraTune:
     COARSE = (-20, -15, -10, -5, 0)
     PER_LEVEL = 1
     FINE_STEP = 0
+    LOWER = (-25, -30)       # v0.9.246: when the quietest step wins, look below it
+    PRIOR_MAX_S = 3600.0     # v0.9.246: earlier runs count for an hour
 
     def __init__(self, port: int, mycall: str, target: str, link=None, clock=time.monotonic, ready_s=READY_S,
                  coarse=None, per_level=None, gap_s: float = 0.5, prior=None, fine_step=None):
@@ -351,8 +353,14 @@ class VaraTune:
         self.gap_s = gap_s
         self.stats = DriveStats()
         if prior is not None:                       # this station's earlier VARA Tune results
+            # v0.9.246 (DW3IRF): only recent ones. A run from hours before, with the
+            # RA-Board's plug half seated, kept pulling the average away from what the
+            # station did now -- after a fix, the old pings outvoted the new.
+            cutoff = time.time() - self.PRIOR_MAX_S
             for d, rows in prior.by_drive.items():
-                self.stats.by_drive[d] = list(rows)
+                keep = [r for r in rows if len(r) > 3 and r[3] >= cutoff]
+                if keep:
+                    self.stats.by_drive[d] = keep
         self.fine_step = self.FINE_STEP if fine_step is None else fine_step
         self.progress = ""               # for the window: what it is doing now
         self.lines_log: list = []
@@ -430,6 +438,15 @@ class VaraTune:
                 res["error"] = f"{self.target} answered none of the {res['pings']} pings"
                 return res
             best = self.stats.best()
+            # v0.9.246 (DW3IRF): the quietest step won (+25.5 at -15 and at -20), so
+            # nothing said whether quieter still was better. Go on down while it is.
+            for d in self.LOWER:
+                if best != min(self.stats.by_drive) or d >= best or d < -30 or d in self.stats.by_drive:
+                    break
+                res["lower"] = True
+                if level(d) in ("closed", "cancelled", "wrong"):
+                    break
+                best = self.stats.best()
             if self.fine_step:
                 for d in sorted({best - self.fine_step, best, best + self.fine_step}):   # a closer look around it
                     if -30 <= d <= 0 and (d == best or d not in self.stats.by_drive):
@@ -437,10 +454,41 @@ class VaraTune:
                             break
                 best = self.stats.best()
             drive(best)
-            res.update(ok=True, best=best, summary=self.stats.summary())
+            res.update(ok=True, best=best, summary=self.stats.summary(), hint=flat_vu_hint(self.stats))
             return res
         finally:
             link.close()
+
+
+FLAT_SPAN_DB = 15      # drive levels at least this far apart...
+FLAT_VU_DB = 4         # ...whose far-end VU moved less than this
+
+
+def flat_vu_hint(stats) -> str:
+    """v0.9.246 (DW3IRF, 19 Dec 2026): over a whole day the far station's VU
+    for this Pi sat at -16 (K6IRF-10) and -42 (N3LO-10) at every drive from
+    -25 to -5, and its S/N would not rise above ~+10 whatever was changed.
+    Reseating the RA-Board's USB plug ended it: the VU followed the drive again
+    and S/N went to +25. A receiver that hears the same level whatever you send
+    is being sent something squashed flat -- a limiter, or a bad contact in the
+    transmit audio. Nothing in SARA FM's settings fixes that, so say where to
+    look. "" when the VU did follow the drive (or there is too little to tell)."""
+    pts = []
+    for d, rows in stats.by_drive.items():
+        vus = [r[1] for r in rows if r[1] is not None]
+        if vus:
+            pts.append((d, sum(vus) / len(vus)))
+    if len(pts) < 3:
+        return ""
+    span = max(d for d, _ in pts) - min(d for d, _ in pts)
+    vu_moved = max(v for _, v in pts) - min(v for _, v in pts)
+    if span < FLAT_SPAN_DB or vu_moved >= FLAT_VU_DB:
+        return ""
+    return (f"VARA Auto-Tune: the far station heard you at the same level (VU within {vu_moved:.0f} dB) over "
+            f"{span} dB of drive -- your transmit audio isn't following the drive level. Something between "
+            f"the sound card and the radio is squashing it: reseat the interface's USB plug and the cable to "
+            f"the radio first (at DW3IRF that was the whole fix), then check the radio's mic gain or any "
+            f"mic processing.")
 
 
 def tune_text(r: dict) -> str:
@@ -482,7 +530,8 @@ class DriveStats:
     def add(self, drive, r: dict):
         if drive is None or not r.get("ok") or r.get("method") != "ping" or r.get("their_snr") is None:
             return False
-        self.by_drive.setdefault(int(drive), []).append((r["their_snr"], r.get("their_vu"), r.get("snr")))
+        self.by_drive.setdefault(int(drive), []).append((r["their_snr"], r.get("their_vu"), r.get("snr"),
+                                                         time.time()))
         return True
 
     @staticmethod

@@ -166,6 +166,76 @@ by `test_offline.py`, including a full software-only round trip
 (KISS frame → OFDM air link → KISS frame again) with no BPQ32, radio,
 or network required to verify the whole chain.
 
+## v0.9.246 — SARA FM keeps the RA-Board's levels on the Pi
+
+DW3IRF, 19 Dec 2026: the RA-Board was moved to a Windows PC for a test and
+plugged back into the Pi. It came back at the card's own defaults: Mic
+capture at its maximum (35, +23 dB) and PCM playback at 14 (-23 dB). The
+station went deaf -- pings went out, no pong was decoded, the level meter
+sat still -- and nothing on the page said why. It took half an hour and
+amixer over SSH. DW1IRF: "I am sure out there in the field volunteers will
+be at a lost on how to fix it."
+
+pi_mixer.py, Linux only:
+- SARA FM keeps the station's levels in a file of its own,
+  `ra-board-levels.state` in its folder (alsactl's format: the whole card,
+  no sudo). It is made by itself the first time the levels look sane (Mic
+  not at its maximum, Auto Gain Control off), or with **Keep these levels**.
+- **At start**, and when the RA-Board is unplugged and plugged back in while
+  SARA FM runs, a card whose levels differ is put back to them, and the log
+  says what it found and what it set.
+- **Otherwise** a change is only reported -- it may be an operator turning a
+  level down over SSH on purpose. The page shows a warning with **Put the
+  levels back** and **Keep these levels**. Checked every 30 s.
+- With nothing kept and the card plainly wrong (Mic at maximum, AGC on), the
+  page says so and offers **Keep these levels** once it is fixed.
+
+The menu's "Sound card" step no longer forces PCM to 100% when SARA FM keeps
+levels for the station: it puts those back instead. The self-test no longer
+warns about a lowered PCM then (-10 dB is DW3IRF's chosen level) -- the one
+promised in 0.9.244's notes.
+
+Also from that night, for the record: VARA S/N from the Pi to K6IRF-10 sat
+at +9.5 dB whatever the power, PCM or PTT tail. A VARA Tune found it: drive
+-5 dB overdrove the radio's mic input; -15 to -20 gives +25.5, the same as
+SARA FM with VerityRF on Windows on the same radio (+26). The far end's VU
+in a ping reply turned out not to track the drive reliably, so a flat VU is
+no evidence of a limiter -- run a VARA Tune.
+
+- Tests: test_pi_mixer.py (33).
+
+### VARA Tune: lower when the quietest wins, and a warning when the level is flat
+
+Windows and the Pi alike (vara_ping.py).
+
+**What the logs showed afterwards.** The VARA Tune was not the whole story. All
+day the far stations heard the Pi at the same level whatever the drive --
+K6IRF-10 at VU -16 from -25 to -5, N3LO-10 at VU -42 -- and S/N stayed near +10;
+every Tune picked -5 or -10. The RA-Board was then unplugged for a Windows test
+and plugged back in, with no setting changed (its three controls read the same
+before and after). From then on the far VU followed the drive (-18 at 0 dB,
+-32 at -20 dB), K6IRF-10 heard +25.5 at -15 and -20, N3LO-10 went from ~+10 at
+VU -42 to +14.5 at VU -26 at 17 dB less drive, and a VARA session ran at 1798
+bps against 300-675 earlier. Both receivers changing at once puts it on this
+station's transmit side: most likely a half-seated plug or cable, reseated by
+the move. DW1IRF adds that N3LO-10 has always heard him less well than he hears
+it, on VARA FM too.
+
+- **Lower when the quietest step wins.** The Tune tries -20..0; when -20 is
+  best it goes on to -25, then -30, while each is better. Tonight's Tune won
+  at -20 with +25.5 at -15 too, and nothing said whether quieter was better.
+- **"Your transmit audio isn't following the drive level."** When the far
+  station's VU moves less than 4 dB over 15 dB or more of drive, the Tune says
+  so and says where to look: reseat the interface's USB plug and the cable to
+  the radio, then the radio's mic gain or mic processing. No setting in SARA
+  FM fixes a squashed signal; a day went on looking for one.
+- **Earlier runs count for an hour.** A Tune adds to the same station's
+  earlier results (0.9.213), but runs from hours before -- with the plug half
+  seated -- kept pulling the average back to the old answer after the fix.
+  Results over an hour old, and ones kept by older versions, are left out.
+
+- Tests: test_vara_tune_lower.py (13).
+
 ## v0.9.245 — Restart and Reboot buttons on the Pi, and guards for its VARA settings
 
 DW1IRF: "Can we add a reboot or restart button on the sara fm pi so we don't

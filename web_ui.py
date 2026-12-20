@@ -161,6 +161,16 @@ def drive_ok(val) -> bool:
         return False
 
 
+def mixer_view(app) -> dict:
+    """v0.9.246: the RA-Board's levels for the page: a warning with buttons
+    when they are not this station's own (pi_mixer.py)."""
+    res = getattr(app, "_mixer_state", None) or {}
+    st = res.get("state")
+    if st not in ("changed", "unkept"):
+        return {}
+    return {"state": st, "text": res.get("text", ""), "put_back": st == "changed"}
+
+
 def pi_warnings(app, platform=None) -> list:
     """v0.9.245: the settings that silently break VARA on a Pi, shown on the
     page for as long as they stay that way (DW3IRF lost VARA to each one)."""
@@ -447,6 +457,7 @@ class WebUI:
             "notices": notices,
             "headless": self.headless,
             "warnings": pi_warnings(a),
+            "mixer": mixer_view(a),
             "report_seq": getattr(self, "_report_seq", 0),
             "report_error": getattr(self, "_report_error", ""),
             "power": {"restart": True, "service": under_systemd(),
@@ -729,6 +740,9 @@ class WebUI:
         elif name == "quit":
             a._log("SARA FM closed from the web page.")
             a.after(300, a.destroy)
+        elif name in ("mixer_put_back", "mixer_keep"):   # v0.9.246
+            import sara_pingpong
+            (sara_pingpong.App._mixer_put_back if name == "mixer_put_back" else sara_pingpong.App._mixer_keep)(a)
         elif name == "restart_app":                # v0.9.245
             if under_systemd():
                 a._log("Restart from the web page: SARA FM closes and the system starts it again "
@@ -915,7 +929,7 @@ ACTIONS = {"start", "stop", "drop_link", "ping", "version", "tune", "tune_tx", "
            "term_connect", "term_disconnect", "term_send",
            "set", "levels", "refresh_devices", "test_ptt", "save_report", "record", "chat_send",
            "chat_net", "chat_read", "dismiss", "show_window", "hide_window", "quit",
-           "check_verityrf", "vara_ping", "vara_tune", "restart_app", "reboot_pi"}
+           "check_verityrf", "vara_ping", "vara_tune", "restart_app", "reboot_pi", "mixer_put_back", "mixer_keep"}
 
 
 PAGE = r"""<!doctype html>
@@ -1231,7 +1245,11 @@ function render(){const s=S;if(!s)return;
   else if(s.rec.ready&&!rn.dataset.done){rn.dataset.done='1';
    rn.innerHTML='<a href="/recording" download>download the recording</a> - send this file for a look at the audio';}}
  $('tlevels').textContent=s.target_levels||'';
- $('notices').innerHTML=(s.warnings||[]).map(w=>`<div class="notice warning">${esc(w)}</div>`).join('')+s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
+ const mx=s.mixer||{};
+ $('notices').innerHTML=(mx.state?`<div class="notice warning">${esc(mx.text)}<div class="btns" style="margin-top:6px">`
+  +(mx.put_back?`<button onclick="act('mixer_put_back')">Put the levels back</button> `:'')
+  +`<button onclick="if(confirm('Keep the RA-Board\'s levels as they are now? SARA FM will put them back to these after a replug or reboot.'))act('mixer_keep')">Keep these levels</button></div></div>`:'')
+  +(s.warnings||[]).map(w=>`<div class="notice warning">${esc(w)}</div>`).join('')+s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
  renderChat();renderTerm();if(!setupBuilt)buildSetup(false);
  const wb=s.platform==='win32';$('winbtns').hidden=!wb;$('winhint').hidden=!wb;
  if(wb){$('b-win').textContent=s.window_shown?'Hide window on the PC':'Show window on the PC';}

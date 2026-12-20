@@ -343,7 +343,12 @@ Go ahead?" || return 0
         else
             echo "-- this card has no Auto Gain Control setting, nothing to turn off"
         fi
-        if amixer -c "$card" sget PCM >/dev/null 2>&1; then
+        if [ -f "$HOME/sara-fm/ra-board-levels.state" ]; then
+            # 0.9.246: SARA FM keeps this station's own levels -- put those back
+            # rather than forcing PCM to 100% over a level chosen on purpose
+            alsactl -f "$HOME/sara-fm/ra-board-levels.state" restore "$card" 2>&1 | tail -2
+            echo "-- levels: put back to the ones SARA FM keeps for this station"
+        elif amixer -c "$card" sget PCM >/dev/null 2>&1; then
             amixer -c "$card" sset PCM 100% 2>&1 | tail -2
             echo "-- PCM playback: 100%"
         else

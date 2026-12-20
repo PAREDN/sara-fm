@@ -123,7 +123,12 @@ PYEOF
     local pcm_db
     pcm_db="$(printf '%s' "$mix" | sed -n '/Simple mixer control .PCM./,/^Simple/p' \
              | grep -o '\[-\?[0-9.]\+dB\]' | head -1 | tr -d '[]dB')"
-    if [ -n "$pcm_db" ]; then
+    # 0.9.246: SARA FM keeps this station's own levels (ra-board-levels.state) and
+    # puts them back after a replug, so a lowered PCM there is a choice, not a pad.
+    local kept_file; kept_file="$(conf_get SARA_DIR "$HOME/sara-fm")/ra-board-levels.state"
+    if [ -n "$pcm_db" ] && [ -f "$kept_file" ]; then
+        st_pass "PCM playback is ${pcm_db} dB (SARA FM keeps this station's levels and restores them)"
+    elif [ -n "$pcm_db" ]; then
         if awk "BEGIN{exit !($pcm_db <= -3)}"; then
             st_warn "PCM playback is ${pcm_db} dB -- transmit audio is being padded" \
                     "amixer -c $card set PCM 100% && sudo alsactl store"
