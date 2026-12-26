@@ -30,6 +30,14 @@ sudo apt-get update
 sudo apt-get install -y python3 python3-venv python3-numpy python3-scipy python3-pyaudio \
      python3-tk python3-serial python3-gpiozero xvfb libusb-1.0-0 \
      libudev-dev libusb-1.0-0-dev socat
+# v0.9.248: APRS -- Direwolf decodes, fed by SARA FM (it never opens the
+# RA-Board itself). Its own service, if the package brings one, stays off:
+# a Direwolf started on its own would take the sound card from SARA FM.
+if sudo apt-get install -y direwolf; then
+    sudo systemctl disable --now direwolf >/dev/null 2>&1 || true
+else
+    echo "   (Direwolf did not install -- SARA FM works without it; APRS needs it: sudo apt install direwolf)"
+fi
 
 echo "== 2/5 Python environment (uses the system numpy/scipy, adds hidapi)"
 # 0.9.136, field (DW1IRF-5): "venv/bin/pip: cannot execute: required file

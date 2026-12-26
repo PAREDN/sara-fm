@@ -1109,6 +1109,7 @@ class AudioEngine:
                 self._rec_done = np.concatenate(rec)
                 self._rec = None
         block_peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
+        self._note_raw_peak(t_block, block_peak)                # v0.9.247
         gain = getattr(self, "_rx_gain", 1.0)
         if gain != 1.0:
             # Digital boost/cut before EVERYTHING downstream (modem, level
@@ -1116,6 +1117,12 @@ class AudioEngine:
             # level. It can't restore detail lost to a too-quiet or clipped
             # sound card -- it only rescales what arrived.
             samples = samples * gain
+        tap = getattr(self, "on_rx_audio", None)     # v0.9.248: APRS (Direwolf) hears the same audio
+        if tap is not None:
+            try:
+                tap(samples)
+            except Exception:
+                pass
         if getattr(self, "_rx_async", False):
             self._rx_times_q().append(t_block)
             self._rx_q.put(samples)
@@ -1195,6 +1202,37 @@ class AudioEngine:
             rx = getattr(self, "receiver", None)
             if rx is not None:
                 rx.noise_floor_rms = self.noise_floor_rms
+
+    # v0.9.247 (DW3IRF, 23 Dec 2026): a radio whose audio never reaches the
+    # sound card. A whole evening of pings got "no pong" while K6IRF-10's
+    # replies were plain on an HT: the only frames decoded were the Pi's own
+    # transmissions, crosstalk inside the RA-Board, and nothing else came in
+    # at all. "No pong" sent the operator to the far station. The raw input
+    # (before RX gain) between our transmission and the timeout says which:
+    # a reply heard but not decoded still moves it; a speaker lead that came
+    # out, or a volume knob turned down, leaves it at the noise of the
+    # sound card itself.
+    RAW_HISTORY_S = 30.0
+    SILENT_RAW_DBFS = -55.0     # a received signal here reads about -42 raw
+
+    def _note_raw_peak(self, t: float, peak: float):
+        h = getattr(self, "_raw_hist", None)
+        if h is None:
+            h = self._raw_hist = collections.deque()
+        keyed = bool(getattr(self, "_ptt_keyed", False))
+        h.append((t, peak, keyed))
+        while h and t - h[0][0] > self.RAW_HISTORY_S:
+            h.popleft()
+
+    def raw_peak_between(self, t0: float, t1: float):
+        """The loudest raw input (dBFS, before RX gain) heard between t0 and t1
+        while this station was not transmitting -- or None if no audio arrived
+        in that time."""
+        h = getattr(self, "_raw_hist", None) or ()
+        peaks = [p for (t, p, keyed) in list(h) if t0 <= t <= t1 and not keyed]
+        if not peaks:
+            return None
+        return 20 * np.log10(max(max(peaks), 1e-6))
 
     def _track_noise(self, rms: float, n: int):
         if getattr(self, "_noise_blocks", None) is None:
@@ -1755,6 +1793,59 @@ class AudioEngine:
                 self._key_down()
                 self._last_tx_end = time.time()   # yield-to-reply reference (v0.8.4)
 
+
+    # ── APRS (v0.9.248) ───────────────────────────────────────────────
+    def transmit_audio(self, make_audio, tx_gain: float | None = None, max_wait_s: float = 60.0,
+                       busy=None, holdoff=(1.0, 2.5)) -> bool:
+        """Blocking: send ready-made audio (an APRS packet) the way SARA FM sends
+        its own frames -- after the channel is clear, under the same TX lock and
+        PTT (so the radio lock VerityRF shares, too), at this station's TX level.
+        make_audio(lead_ms, amplitude) returns the samples: the lead is the TX
+        delay setting, carried as the packet's own preamble rather than
+        silence.
+
+        v0.9.250 (DW1IRF, 25 Dec): it waits instead of giving up. busy() adds
+        what SARA FM's own carrier sense can't see -- another APRS packet --
+        and once both read clear it waits a random 1-2.5 s more (APRS stations'
+        own manners: the bot's ack and reply come back to back, and an ack fired
+        into the gap landed on the second one). Returns False only if the
+        channel never came clear within max_wait_s."""
+        if tx_gain is None:
+            tx_gain = getattr(self, "tx_level", DEFAULT_TX_LEVEL)
+        busy_fn = busy or (lambda: False)
+        start = time.time()
+
+        def clear() -> bool:
+            return not self.is_channel_busy() and not busy_fn()
+
+        while True:
+            while not clear():
+                if time.time() - start > max_wait_s:
+                    return False
+                time.sleep(0.2)
+            time.sleep(random.uniform(*holdoff))
+            if not clear():
+                continue
+            # v0.9.251: the tail too -- the TX tail setting (at least 150 ms), as
+            # the packet's own closing flags. v0.9.250 ended 50 ms after the last
+            # bit, and on DW1IRF (RemoteRig to Navotas) most short packets -- the
+            # acks -- were never heard: the transmitter let go before the end.
+            tail_ms = max(150.0, float(getattr(self, "tx_tail_ms", DEFAULT_TX_TAIL_MS)))
+            try:
+                audio = make_audio(float(getattr(self, "tx_lead_ms", 300)), FILL_AMPLITUDE * tx_gain, tail_ms)
+            except TypeError:
+                audio = make_audio(float(getattr(self, "tx_lead_ms", 300)), FILL_AMPLITUDE * tx_gain)
+            with self._tx_lock:
+                if not clear():
+                    continue
+                self._key_up()
+                try:
+                    self._tx_write(np.asarray(audio, dtype=np.float32).tobytes())
+                    self._tx_write(np.zeros(int(ofdm.SAMPLE_RATE * 0.03), dtype=np.float32).tobytes())
+                finally:
+                    self._key_down()
+                    self._last_tx_end = time.time()
+            return True
 
     # ── TUNE (v0.7.0) ─────────────────────────────────────────────────
     def transmit_tone(self, seconds: float = 10.0, tx_gain: float | None = None):

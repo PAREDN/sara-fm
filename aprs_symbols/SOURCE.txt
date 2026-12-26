@@ -1,0 +1,3 @@
+APRS symbols: the aprs.fi high-resolution symbol set by Heikki Hannikainen, OH7LZB.
+Source: https://github.com/hessu/aprs-symbols/
+Free for APRS applications; see COPYRIGHT.md for each symbol.

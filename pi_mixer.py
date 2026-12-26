@@ -15,6 +15,14 @@ So SARA FM keeps the levels the station works with, in a file of its own
 * while running, a change is only REPORTED, with one tap to put the levels
   back and one to keep the new ones -- it may be an operator turning a knob
   over SSH, and SARA FM must not fight them;
+* v0.9.247 (DW3IRF, 20 Dec 2026): except a replug. Unplugged and back
+  within one 30 s look (now 5 s), the card never read as gone, so its factory levels
+  (Mic 35, PCM 14) were only reported, and the next VARA ping went out at
+  them and was not answered. A replug is now told apart two ways: the USB
+  device number in /proc/asound/cardN/usbbus changes (the kernel gives a
+  replugged device a new one), or Mic jumps to its maximum, which is where
+  an RA-Board comes back and which no working station uses. Either is put
+  back at once, as at start;
 * with no file yet, the levels are kept as soon as they look sane (Mic not
   at its maximum, Auto Gain Control off); while they don't, the page says so.
 
@@ -27,7 +35,7 @@ import re
 import subprocess
 
 STATE_NAME = "ra-board-levels.state"
-CHECK_S = 30.0
+CHECK_S = 5.0          # v0.9.247: was 30 -- a replug is put back before the next call goes out
 
 
 def card_of(device_label: str):
@@ -97,15 +105,27 @@ def sane(lv: dict) -> list:
     return bad
 
 
+def usb_id_of(card, root: str = "/proc/asound") -> str:
+    """The card's USB bus/device ("001/005"), or "" -- a replugged device gets a
+    new device number, even in the same socket."""
+    try:
+        with open(os.path.join(root, f"card{int(card)}", "usbbus"), encoding="ascii", errors="replace") as fh:
+            return fh.read().strip()
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
 class Mixer:
     """The RA-Board's levels against the ones SARA FM keeps. `run` is
     subprocess.run (tests pass a fake)."""
 
-    def __init__(self, folder: str, run=None):
+    def __init__(self, folder: str, run=None, usb_id=None):
         self.path = os.path.join(folder, STATE_NAME)
         self._run = run or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=5))
+        self._usb_id = usb_id or usb_id_of
         self.kept = None          # levels in the kept file, as last read
         self.card = None
+        self._seen_usb = None     # v0.9.247: the card's USB device, as last seen
 
     def _call(self, cmd) -> tuple:
         try:
@@ -151,6 +171,10 @@ class Mixer:
             # unplugged and back while SARA FM ran: the same as a fresh start --
             # nobody turned a knob, the card just came back at its defaults
             at_start, self._gone = True, False
+        uid = self._usb_id(card)
+        replugged = bool(uid and self._seen_usb and uid != self._seen_usb)      # v0.9.247
+        if uid:
+            self._seen_usb = uid
         if self.kept is None and os.path.exists(self.path):
             self.kept = self._levels_in_file(card) or None
         if self.kept is None:
@@ -164,7 +188,12 @@ class Mixer:
                     "text": "RA-Board levels not kept yet: " + "; ".join(bad)}
         if same(lv, self.kept):
             return {"state": "ok", "live": lv, "kept": self.kept, "text": ""}
-        if at_start:
+        if not replugged and self.kept is not None:
+            # v0.9.247: Mic at its maximum is where an RA-Board comes back after a
+            # replug -- and it clips, so no working station keeps it there
+            replugged = ("mic" in lv and "mic_max" in lv and lv["mic"] >= lv["mic_max"]
+                         and self.kept.get("mic", lv["mic"]) < lv["mic_max"])
+        if at_start or replugged:
             ok, txt = self.put_back(card)
             if ok:
                 return {"state": "restored", "live": self.live(card), "kept": self.kept,

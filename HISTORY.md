@@ -166,6 +166,217 @@ by `test_offline.py`, including a full software-only round trip
 (KISS frame → OFDM air link → KISS frame again) with no BPQ32, radio,
 or network required to verify the whole chain.
 
+## v0.9.254 — APRS: "Send position now" sends the position in the boxes
+
+Field (DW1IRF, 25 Dec 2026): "Send position now" did nothing while Send
+(messages) always worked. The latitude and longitude boxes showed grey
+example numbers (placeholders), which look filled in but aren't a
+position, so the beacon kept refusing with a line in the log only.
+
+- The button saves the latitude and longitude in the boxes first, then
+  sends; with none, it says to tap the map. With APRS off it says so
+  instead of queueing silently. The log shows the position sent.
+- Windows map: a plain click sets the position (as a tap does on the phone
+  page); right-click still does; a drag moves the map, a double-click zooms
+  without setting it.
+- The boxes' placeholder now reads "not set -- tap the map", and the APRS
+  status line says "position not set" until there is one. Windows likewise.
+
+- aprs_engine.py (beacon_now), web_ui.py, aprs_window.py; test_aprs.py +4
+
+## v0.9.253 — APRS map: a real map on Windows, APRS symbols, tap to set position, path choices
+
+Asked by DW1IRF (25 Dec 2026), after APRS worked from the Pi on 144.390:
+
+- **Windows: a real map.** aprs_map.py, an OpenStreetMap map in the APRS
+  window with no extra packages: tiles by urllib (an identifying
+  User-Agent, kept on disk 30 days, only what is on screen -- OpenStreetMap's
+  rules), drawn as Tk images. Drag, wheel or +/- to zoom, double-click,
+  "Fit all". Range rings stay as the other view, for no internet; their
+  labels no longer print over each other.
+- **APRS symbols or dots**, on both maps and the range rings: the aprs.fi
+  symbol set (github.com/hessu/aprs-symbols, free for APRS software, its
+  source and copyright notes shipped beside it in aprs_symbols\), overlays
+  included. A setting picks symbols (default) or dots.
+- **Set the position from the map.** "Use this phone's location" can't work
+  on the Pi's page: phones give their location only to https pages, and
+  this one is plain http on the station's own network. It now says so where
+  you can see it, and a tap on the map fills latitude and longitude. On
+  Windows, right-click the map.
+- **Path: a list** -- WIDE1-1; WIDE1-1,WIDE2-1; WIDE1-1,WIDE2-2; none
+  (direct only); or Other to type one.
+- **Phone page: Stations heard scrolls in its own box** instead of running
+  down the page.
+
+- aprs_map.py, aprs_symbols\ (new); aprs_engine.py (symbol_cell,
+  symbols_dir, "map_icons", the heard list's symbols); web_ui.py (map,
+  /aprs-sym/, path list, tap to set); aprs_window.py; build_exe.bat
+- test_aprs.py: +13 checks
+
+## v0.9.252 — APRS sounds (heard back, acked, message in) and a character counter
+
+Asked by DW1IRF (25 Dec 2026, first good APRS test from the Pi on 144.390):
+a sound to know a packet was heard back, without watching the screen.
+
+- One short high beep when a digipeater repeats our packet (once per packet,
+  however many digipeaters repeat it; the log says which one); two rising
+  beeps when a message is acked; three when a message comes in.
+- A counter beside the APRS message box: how many of the 67 characters an
+  APRS message can carry are left (orange at 10, red past the end).
+- Phone page: Web Audio (the browser lets a page sound only after a tap on
+  it -- any tap does). Windows: winsound, from SARA FM itself, whether or
+  not the APRS window is open. On by default; APRS settings switch it off.
+
+- aprs_engine.py (events, last_digi, "sounds"), web_ui.py, aprs_window.py,
+  sara_pingpong.py (_aprs_sound_tick)
+- test_aprs.py: +10 checks
+
+## v0.9.251 — APRS: the packet ends with the TX tail
+
+Field (DW1IRF over RemoteRig, DX1FLR's UZ7HO monitor, 25 Dec 2026): the
+messages DX1FLR-7 heard were acked in 2 s, but it heard none of DW1IRF's
+acks to the bot (so the bot kept sending its replies) and missed first tries
+of messages. v0.9.250 ended an APRS packet about 50 ms after its last bit
+(3 flags and 30 ms of silence); SARA FM's own frames have the TX tail
+setting (150 ms by default) after them for this reason -- the transmitter
+can let go before the end of the audio has gone out. APRS packets now close
+with the TX tail (at least 150 ms) of flags, which no decoder minds.
+
+- audio_io.py (transmit_audio asks for the tail), aprs_engine.py
+- test_aprs.py: +2 checks
+
+## v0.9.250 — APRS: louder, waits instead of dropping, listens for other packets
+
+Field (DW1IRF and DX1FLR's UZ7HO monitor, 25 Dec 2026): two of four tries of
+a message were never heard at DX1FLR-7, while PinPoint on the same radio was
+answered at once; and two acks to the DX1PRD-1 bot were dropped ("channel
+stayed busy"), so the bot sent the same message three times.
+
+- **APRS TX level**, a dB offset from the TX level, +6 dB by default. v0.9.248
+  matched the APRS tone's level to SARA FM's data signal, but that signal is
+  mostly peaks over a low average, and a steady tone at the same level is
+  several dB quieter -- about -15 dBFS at DW1IRF's 38 %: low deviation, heard
+  only some of the time. Set it louder until the digipeater repeats every
+  packet. Phone page and Windows APRS settings.
+- **Waits, never drops.** transmit_audio waits for a clear channel (up to 60 s)
+  instead of giving up when it turned busy at the last moment; an ack or a
+  beacon that still couldn't go out is tried again 10 s later (3 times).
+- **Hears other APRS packets.** SARA FM's own carrier sense counts only SARA
+  signals ("SARA-PP signals only"); APRS now also holds off while the
+  channel's power sits in the AFSK tones (works with the squelch open too) or
+  is well above the quiet between transmissions, or a packet was decoded in
+  the last half second -- then waits a random 1-2.5 s more, as APRS stations
+  do: the bot's ack and reply come back to back.
+- **Only a real session holds it back**: connected-mode frames, sent or
+  heard, in the last 20 s -- not another station's SARA beacon.
+- **First retry after 15 s** (was 30): DX1FLR's igate acks within 2-3 s once
+  it hears a packet.
+
+- aprs_engine.py, audio_io.py (transmit_audio), sara_pingpong.py
+  (_aprs_transmit), web_ui.py and aprs_window.py (APRS TX level)
+- test_aprs.py: +17 checks
+
+## v0.9.249 — APRS: replies through an igate, Direwolf's level, the map
+
+First field test of v0.9.248 (DW1IRF, 25 Dec 2026): the message to the
+DX1PRD-1 bot went out and was digipeated by DX1FLR-7, and Direwolf decoded
+the bot's ack and reply -- but SARA FM showed neither, while PinPoint on the
+same radio did.
+
+- **Third-party packets.** The bot is on the internet; its acks and replies
+  reach the radio through DX1FLR-7's igate as
+  `DX1FLR-7>APBPQ1:}DX1PRD-1>APZ100,TCPIP,DX1FLR-7*::DW1IRF-8 :ack325`. SARA
+  FM read that as a packet from DX1FLR-7 that was not a message. It now
+  unwraps the `}` header (nested ones too): acks mark the message acked,
+  replies show from DX1PRD-1 and are acked back (the igate gates the ack to
+  the internet), and the heard list says "internet, via DX1FLR-7".
+- **Every packet heard is in the log** as "APRS RX", so a report shows what
+  APRS heard.
+- **Direwolf's level.** "Audio input level is too low" at SARA FM's working
+  level (-30 dBFS). The audio handed to Direwolf now has a slow gain of 1x
+  to 10x towards -16 dBFS RMS.
+- **A map.** Phone page: OpenStreetMap through Leaflet when the phone has
+  the internet (own station blue, heard direct green, through a digipeater
+  or igate orange, a popup per station); without it, a range-and-bearing
+  plot around this station. Windows: a Map tab with the range-and-bearing
+  plot.
+
+- aprs_engine.py (third_party, APRS RX log, feed gain), web_ui.py (map),
+  aprs_window.py (Map tab)
+- test_aprs.py: +8 checks, including DW1IRF's own packets
+
+## v0.9.248 — APRS in SARA FM (volunteers first): Direwolf decodes, SARA FM sends
+
+PAREDN runs its own APRS network on the same frequency and radio as its
+Winlink gateways. Volunteers ran UZ7HO's soundmodem and PinPoint beside SARA
+FM for it; now SARA FM does APRS itself, on the audio it already listens to.
+
+- **Receive: Direwolf, fed by SARA FM.** SARA FM starts Direwolf and hands
+  it the radio audio over UDP on this machine (960-sample datagrams:
+  Direwolf reads at most 2000 bytes at a time). Direwolf never opens the
+  sound card -- on the Pi only one program can open the RA-Board -- and its
+  output device is "null". Decoded frames come back on its KISS port.
+  Direwolf is GPL-2.0-or-later and runs as its own program beside SARA FM,
+  as VerityRF does; on Windows it is bundled (direwolf\), on the Pi it comes
+  from Raspberry Pi OS (install_pi.sh installs it and keeps its own service
+  off, so it never takes the sound card).
+- **Transmit: SARA FM.** aprs_afsk.py builds the AX.25 UI frame (FCS,
+  HDLC bit stuffing, NRZI) and the 1200-baud Bell 202 signal, verified by
+  Direwolf's own decoder. AudioEngine.transmit_audio sends it like SARA FM's
+  own frames: clear channel, the TX lock, PTT (and so the radio lock shared
+  with VerityRF), the TX level, with the TX delay carried as flags. Never
+  during a VARA session or within 20 s of a SARA frame (a Winlink session).
+- **Messages** to any station, the DX1PRD-1 bot included: numbered, acked,
+  retried at 30 / 60 / 120 / 240 s, given up after 5 tries; incoming
+  messages acked (every copy, as APRS asks) and shown once; our message
+  heard back through a digipeater reads "digipeated".
+- **Position beacon**: a fixed position, every 10 minutes or more (a shared
+  Winlink channel), "=" (this station takes messages).
+- **Stations heard**: position (uncompressed, compressed and Mic-E, each
+  checked against Direwolf), distance and bearing, path, comment.
+- **Where**: an APRS tab on the phone page, an APRS window on Windows
+  (menu bar). Off until switched on; settings in aprs.json.
+- Gateways next: the same 1200 modem offered to BPQ32 in place of UZ7HO.
+
+- aprs_afsk.py, aprs_engine.py, aprs_window.py (new); audio_io.py
+  (on_rx_audio tap, transmit_audio); sara_pingpong.py (_aprs_attach,
+  _aprs_enable, _aprs_transmit, APRS menu); web_ui.py (APRS tab, aprs_*
+  actions); pi/install_pi.sh (direwolf); build_exe.bat (direwolf folder)
+- test_aprs.py (new: 55 checks, 60 with Direwolf on the machine)
+
+## v0.9.247 — The Pi's RA-Board: levels back after a quick replug and every start; "no sound from the radio"
+
+Field (DW3IRF, 20 and 23 Dec 2026), three things the Pi got wrong about its
+own sound card:
+
+- **A quick replug was only reported.** Unplugged and back inside one 30 s
+  look, the card never read as gone, so its factory levels (Mic 35, PCM 14)
+  were shown as "changed" and the next VARA ping went out at them, unheard.
+  A replug is now recognised by the kernel's new USB device number for the
+  card (/proc/asound/cardN/usbbus) or by Mic at its maximum -- where an
+  RA-Board comes back and no working station keeps it -- and put back at
+  once. The look is every 5 s, not 30. Any other change is still only
+  reported (it may be an operator over SSH).
+- **A Stop/Start from the page kept the wrong levels.** Only the program's
+  own start put the kept levels back; every start of the modem does now,
+  including the restart after each VARA call (a read, and a write only if
+  they differ).
+- **"No pong" when the radio's audio never arrived.** A whole evening of
+  pings to K6IRF-10 timed out while its replies were plain on an HT: the
+  only frames decoded were the Pi's own transmissions (crosstalk inside the
+  RA-Board) and the decoder saw nothing else at all. The engine now keeps
+  the raw input peak (before RX gain) for the last 30 s; when two pings in a
+  row time out with that input below -55 dBFS (a received signal there
+  reads about -42) between our transmission and the timeout, the log says
+  NO SOUND FROM THE RADIO and points at the volume knob, the RX cable at both
+  ends and the RX pot, and the Pi page shows it as a warning for 10 minutes.
+  A reply heard but not decoded, or any pong, clears it.
+
+- pi_mixer.py (usb_id_of, replug test, CHECK_S 5), audio_io.py
+  (_note_raw_peak, raw_peak_between), sara_pingpong.py (_check_silent_radio,
+  levels on every start), web_ui.py (pi_warnings)
+- test_pi_mixer.py: +6 checks; test_silent_radio.py (new, 12 checks)
+
 ## v0.9.246 — SARA FM keeps the RA-Board's levels on the Pi
 
 DW3IRF, 19 Dec 2026: the RA-Board was moved to a Windows PC for a test and

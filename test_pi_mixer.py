@@ -140,7 +140,11 @@ check("...and SARA FM says what it found and what it did",
 
 card.replug()
 r = m2.check(3, at_start=False)
-check("while running, a change is only reported", r["state"] == "changed" and card.mic == 35, str(r))
+check("v0.9.247: a replug while running (Mic back at its maximum) is put back by itself",
+      r["state"] == "restored" and (card.pcm, card.mic) == (27, 10), str(r))
+card.pcm = 20
+r = m2.check(3, at_start=False)
+check("while running, any other change is only reported", r["state"] == "changed" and card.pcm == 20, str(r))
 ok, txt = m2.put_back(3)
 check("'Put the levels back' puts them back", ok and (card.pcm, card.mic) == (27, 10), txt)
 
@@ -176,6 +180,26 @@ check("plugged back in while running: put back by itself, like a fresh start",
       r["state"] == "restored" and (card.pcm, card.mic) == (24, 10), str(r))
 check("the AGC switch's real name ('... Playback Switch') is read from the kept file",
       pi_mixer.parse_state("name 'Auto Gain Control Playback Switch'\nvalue true\n") == {"agc": True})
+
+print("== v0.9.247: a quick replug, told by the USB device number ==")
+d4 = tempfile.mkdtemp()
+card = Card()
+dev = {"id": "001/005"}
+m4 = pi_mixer.Mixer(d4, run=card.run, usb_id=lambda c: dev["id"])
+m4.check(3, at_start=True)
+card.pcm = 20                                  # factory PCM, but Mic left where it was
+dev["id"] = "001/006"                          # the kernel's new number for the replugged card
+r = m4.check(3, at_start=False)
+check("a new USB device number while running means a replug: put back",
+      r["state"] == "restored" and card.pcm == 27, str(r))
+card.pcm = 20
+r = m4.check(3, at_start=False)
+check("the same device number again: an operator's change, only reported", r["state"] == "changed", str(r))
+root = tempfile.mkdtemp()
+os.makedirs(os.path.join(root, "card3"))
+open(os.path.join(root, "card3", "usbbus"), "w").write("001/005\n")
+check("usbbus is read from /proc/asound/cardN", pi_mixer.usb_id_of(3, root) == "001/005")
+check("...and a card without one gives ''", pi_mixer.usb_id_of(4, root) == "")
 
 print("== nothing kept, and the card is wrong ==")
 d2 = tempfile.mkdtemp()

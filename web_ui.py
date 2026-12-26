@@ -171,6 +171,17 @@ def mixer_view(app) -> dict:
     return {"state": st, "text": res.get("text", ""), "put_back": st == "changed"}
 
 
+def aprs_view(app):
+    """v0.9.248: the APRS tab's state, or None where SARA FM has no APRS."""
+    a = getattr(app, "aprs", None)
+    if a is None:
+        return None
+    try:
+        return a.snapshot()
+    except Exception:
+        return None
+
+
 def pi_warnings(app, platform=None) -> list:
     """v0.9.245: the settings that silently break VARA on a Pi, shown on the
     page for as long as they stay that way (DW3IRF lost VARA to each one)."""
@@ -184,6 +195,11 @@ def pi_warnings(app, platform=None) -> list:
         except Exception:
             return default
     out = []
+    ss = getattr(app, "_radio_silent", None)        # v0.9.247
+    if isinstance(ss, dict) and time.time() - ss.get("t", 0) < 600:
+        out.append(f"No sound from the radio while waiting for {ss.get('target', 'the other station')}'s replies "
+                   "-- not even a squelch burst. If you can hear them answer on another radio, check this "
+                   "radio's volume knob, the RX audio cable at both ends, and the interface's RX pot.")
     mode = str(get("modem_mode_var", ""))
     if mode.startswith("SARA") and "Auto" not in mode:
         return out
@@ -454,6 +470,7 @@ class WebUI:
             },
             "chat": self._chat_snapshot(),
             "term": self._term_snapshot(),
+            "aprs": aprs_view(a),                       # v0.9.248
             "notices": notices,
             "headless": self.headless,
             "warnings": pi_warnings(a),
@@ -727,6 +744,26 @@ class WebUI:
                 a.chat.send_net(text)
             elif to and text.strip():
                 a.chat.send_text(to, text)
+        elif name in ("aprs_on", "aprs_off"):          # v0.9.248
+            import sara_pingpong
+            sara_pingpong.App._aprs_enable(a, name == "aprs_on")
+        elif name == "aprs_save":
+            keys = ("callsign", "path", "beacon", "lat", "lon", "symbol", "comment", "interval_min", "tx_level_db",
+                    "sounds", "map_icons")
+            err = a.aprs.set(**{k: args[k] for k in keys if k in args})
+            a._log(f"APRS settings not saved: {err}" if err else "APRS settings saved.")
+        elif name == "aprs_send":
+            err = a.aprs.send_message(str(args.get("to", "")), str(args.get("text", "")))
+            if err:
+                a._log(f"APRS message not sent: {err}")
+            elif not a.aprs.running():
+                a._log("APRS message queued -- it goes out once APRS is on and the modem is running.")
+        elif name == "aprs_beacon":
+            err = a.aprs.beacon_now(args.get("lat"), args.get("lon"))
+            a._log(f"APRS position not sent: {err}" if err else
+                   f"APRS position queued: {a.aprs.cfg['lat']:.4f}, {a.aprs.cfg['lon']:.4f}.")
+        elif name == "aprs_read":
+            a.aprs.mark_read()
         elif name == "chat_net":
             a.chat.send_net(str(args.get("text", "")), kind=str(args.get("kind", "msg")))
         elif name == "chat_read":
@@ -852,6 +889,22 @@ class WebUI:
                 path = self.path.split("?", 1)[0]
                 if path in ("/", "/index.html"):
                     self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                elif path.startswith("/aprs-sym/"):
+                    # v0.9.253: the APRS symbol sprites, for the map
+                    import aprs_engine
+                    name = path.rsplit("/", 1)[-1]
+                    f = os.path.join(aprs_engine.symbols_dir(), name)
+                    if name not in aprs_engine.SYMBOL_FILES or not os.path.isfile(f):
+                        self.send_error(404)
+                        return
+                    with open(f, "rb") as fh:
+                        body = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif path == "/api/state":
                     with ui._lock:
                         st = ui._state
@@ -928,7 +981,7 @@ class WebUI:
 ACTIONS = {"start", "stop", "drop_link", "ping", "version", "tune", "tune_tx", "tune10", "tx_anyway", "target", "save_target",
            "term_connect", "term_disconnect", "term_send",
            "set", "levels", "refresh_devices", "test_ptt", "save_report", "record", "chat_send",
-           "chat_net", "chat_read", "dismiss", "show_window", "hide_window", "quit",
+           "chat_net", "chat_read", "dismiss", "aprs_on", "aprs_off", "aprs_save", "aprs_send", "aprs_beacon", "aprs_read", "show_window", "hide_window", "quit",
            "check_verityrf", "vara_ping", "vara_tune", "restart_app", "reboot_pi", "mixer_put_back", "mixer_keep"}
 
 
@@ -1006,6 +1059,7 @@ max-height:60vh;overflow:auto}
  <button role="tab" data-tab="radio" aria-selected="true">Radio</button>
  <button role="tab" data-tab="chat">Chat <span id="unread" class="badge" hidden></span></button>
  <button role="tab" data-tab="term">Terminal</button>
+ <button role="tab" data-tab="aprs">APRS <span id="aunread" class="badge" hidden></span></button>
  <button role="tab" data-tab="log">Log</button>
  <button role="tab" data-tab="setup">Setup</button>
 </nav>
@@ -1090,6 +1144,57 @@ max-height:60vh;overflow:auto}
  </div>
 </section>
 
+<section id="tab-aprs" hidden>
+ <div class="card">
+  <div class="row"><b id="aprs-state" style="align-self:center">APRS is off</b>
+   <button id="b-aprs-onoff" class="primary" style="flex:0 0 130px">Switch on</button></div>
+  <div class="hint">APRS on this radio and frequency: Direwolf decodes, SARA FM sends -- only when no Winlink session is on the air.</div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">Messages</h2>
+  <div class="msgs" id="aprs-msgs"></div>
+  <div class="row" style="margin-top:8px"><input type="text" id="aprs-to" placeholder="To (e.g. DX1PRD-1)" autocapitalize="characters" style="flex:0 0 40%">
+   <input type="text" id="aprs-text" placeholder="Message (67 characters)" maxlength="67">
+   <span id="aprs-count" style="flex:0 0 52px;align-self:center;text-align:right;font-variant-numeric:tabular-nums" class="muted">67 left</span></div>
+  <div class="row" style="margin-top:6px"><button id="b-aprs-send" class="primary">Send</button>
+   <button id="b-aprs-bot">To DX1PRD-1 bot</button></div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">Map</h2>
+  <div id="aprs-map" style="height:340px;border-radius:8px;overflow:hidden;background:var(--track)"></div>
+  <div class="hint" id="aprs-map-note"></div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">Stations heard</h2>
+  <div id="aprs-heard" style="font-size:14px;max-height:300px;overflow-y:auto"></div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">APRS settings</h2>
+  <label>APRS callsign (blank: this station's callsign)</label><input type="text" id="aprs-call" placeholder="DW3IRF-7" autocapitalize="characters">
+  <label>Path</label><select id="aprs-pathsel"><option value="WIDE1-1">WIDE1-1</option>
+   <option value="WIDE1-1,WIDE2-1">WIDE1-1, WIDE2-1</option><option value="WIDE1-1,WIDE2-2">WIDE1-1, WIDE2-2</option>
+   <option value="">None (direct only)</option><option value="*">Other...</option></select>
+  <input type="text" id="aprs-path" placeholder="e.g. WIDE2-1" autocapitalize="characters" hidden style="margin-top:6px">
+  <label><input type="checkbox" id="aprs-beacon"> Send my position every</label>
+  <div class="row"><input type="number" id="aprs-interval" min="10" step="5" style="flex:0 0 90px"><span style="align-self:center">minutes (10 or more)</span></div>
+  <div class="row"><div style="flex:1"><label>Latitude</label><input type="text" id="aprs-lat" placeholder="not set -- tap the map" inputmode="decimal"></div>
+   <div style="flex:1"><label>Longitude</label><input type="text" id="aprs-lon" placeholder="not set -- tap the map" inputmode="decimal"></div></div>
+  <button id="b-aprs-gps" style="margin-top:6px">Use this phone's location</button>
+  <div class="hint" id="aprs-gps-near"></div>
+  <label>Map shows</label><select id="aprs-icons"><option value="1">APRS symbols</option><option value="0">Dots</option></select>
+  <label>Symbol</label><select id="aprs-symbol"><option value="/-">House</option><option value="/&gt;">Car</option>
+   <option value="/j">Jeep</option><option value="/k">Truck</option><option value="/[">Person (walking)</option>
+   <option value="/r">Antenna / repeater</option><option value="/o">EOC</option><option value="/+">Red Cross</option></select>
+  <label>Comment</label><input type="text" id="aprs-comment" maxlength="43">
+  <label><input type="checkbox" id="aprs-sounds"> Sounds: one beep when a digipeater repeats my packet, two when a message is acked, three when a message comes in</label>
+  <label>APRS TX level (dB from the TX level; louder until the digipeater repeats every packet)</label>
+  <input type="number" id="aprs-level" min="-20" max="12" step="1" style="max-width:120px">
+  <div class="row" style="margin-top:8px"><button id="b-aprs-save" class="primary">Save APRS settings</button>
+   <button id="b-aprs-beaconnow">Send position now</button></div>
+  <div class="hint" id="aprs-gps-note"></div>
+ </div>
+</section>
+
 <section id="tab-log" hidden><div class="card"><div class="row" style="margin-bottom:8px">
 <button class="btn" id="b-report">Save report</button>
 <span class="muted" id="report-note">this run's log and station details, as one file to send</span>
@@ -1143,7 +1248,8 @@ $('b-report').onclick=async()=>{const n=$('report-note');n.textContent='saving..
  if(S.report_error){n.textContent='could not save the report: '+S.report_error;return;}
  n.innerHTML='<a href="/report" download>download the report</a> - send this file for a test report';};
 document.querySelectorAll('[role=tab]').forEach(t=>t.onclick=()=>{document.querySelectorAll('[role=tab]').forEach(x=>x.setAttribute('aria-selected',x===t));
- ['radio','chat','term','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);});
+ ['radio','chat','term','aprs','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);
+ aprsTab=t.dataset.tab==='aprs';if(aprsTab)aprsBuilt=false;});
 // v0.9.111: the Ping window's picture, drawn as SVG so it works on a phone.
 // The colours and wording come from the state, which gets them from tuning.py
 // -- the same call the desktop window makes -- so the two agree.
@@ -1250,7 +1356,7 @@ function render(){const s=S;if(!s)return;
   +(mx.put_back?`<button onclick="act('mixer_put_back')">Put the levels back</button> `:'')
   +`<button onclick="if(confirm('Keep the RA-Board\'s levels as they are now? SARA FM will put them back to these after a replug or reboot.'))act('mixer_keep')">Keep these levels</button></div></div>`:'')
   +(s.warnings||[]).map(w=>`<div class="notice warning">${esc(w)}</div>`).join('')+s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
- renderChat();renderTerm();if(!setupBuilt)buildSetup(false);
+ renderChat();renderTerm();renderAprs();if(!setupBuilt)buildSetup(false);
  const wb=s.platform==='win32';$('winbtns').hidden=!wb;$('winhint').hidden=!wb;
  if(wb){$('b-win').textContent=s.window_shown?'Hide window on the PC':'Show window on the PC';}
  const pw=s.power||{},lx=String(s.platform||'').startsWith('linux');$('pibtns').hidden=!lx;$('pihint').hidden=!lx;
@@ -1302,6 +1408,121 @@ function renderChat(){const c=S.chat||{convs:[]};let unread=0;c.convs.forEach(x=
  if(openPeer){const cv=c.convs.find(x=>x.peer===openPeer);const box=$('msgs');const atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-20;
   box.innerHTML=(cv?cv.msgs:[]).map(m=>`<div class="msg ${m.dir==='out'?'out':m.dir==='sys'?'sys':''}">${m.dir==='in'&&cv.peer==='*NET'?'<b>'+esc(m.frm)+'</b> ':''}${esc(m.text)}<small>${new Date(m.ts*1000).toLocaleTimeString()}${m.status?' · '+esc(m.status):''}${m.note?' · '+esc(m.note):''}</small></div>`).join('');
   if(atEnd)box.scrollTop=box.scrollHeight;if(cv&&cv.unread)act('chat_read',{peer:openPeer});}}
+let aprsBuilt=false,aprsTab=false;
+// v0.9.252: sounds -- heard back (1 beep), acked (2, rising), message in (3)
+let AC=null,aprsEv=null;
+function unlockAudio(){try{if(!AC)AC=new (window.AudioContext||window.webkitAudioContext)();if(AC.state==='suspended')AC.resume();}catch(e){}}
+document.addEventListener('click',unlockAudio,{once:false});document.addEventListener('touchstart',unlockAudio,{once:false});
+function beeps(freqs){if(!AC)return;let t=AC.currentTime+0.02;
+ freqs.forEach(f=>{const o=AC.createOscillator(),g=AC.createGain();o.frequency.value=f;o.type='sine';
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(0.25,t+0.01);g.gain.linearRampToValueAtTime(0,t+0.12);
+  o.connect(g).connect(AC.destination);o.start(t);o.stop(t+0.13);t+=0.17;});}
+function aprsSounds(a){const e=a.events||{};
+ if(aprsEv&&a.cfg.sounds!==false){
+  if((e.msg||0)>(aprsEv.msg||0))beeps([880,880,880]);
+  else if((e.ack||0)>(aprsEv.ack||0))beeps([660,990]);
+  else if((e.digi||0)>(aprsEv.digi||0))beeps([1320]);}
+ aprsEv=e;
+ const ld=a.last_digi;$('aprs-state').title=ld?('last heard back through '+(ld.by||'a digipeater')+', '+ago(ld.ago)+' ago'):'';}
+function ago(s){return s<60?s+' s':s<3600?Math.round(s/60)+' min':Math.round(s/3600)+' h';}
+function renderAprs(){const a=S.aprs;if(!a){$('aprs-state').textContent='APRS is not available in this version';return;}
+ const on=a.cfg.enabled;$('b-aprs-onoff').textContent=on?'Switch off':'Switch on';
+ $('aprs-state').textContent=on?('APRS '+(a.running?a.status:'waiting for the modem (Start)')+' as '+(a.mycall||'?')
+   +(a.cfg.lat==null?' · position not set':'')
+   +(a.next_beacon_s!=null?' · next position in '+ago(Math.max(0,a.next_beacon_s)):'')):'APRS is off';
+ $('aunread').hidden=!a.unread;$('aunread').textContent=a.unread;
+ if(aprsTab&&a.unread)act('aprs_read');
+ const box=$('aprs-msgs');const atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-20;
+ box.innerHTML=a.msgs.map(m=>`<div class="msg ${m.dir==='out'?'out':''}"><b>${m.dir==='out'?'to ':''}${esc(m.peer)}</b> ${esc(m.text)}<small>${ago(m.ago)} ago${m.dir==='out'?' · '+esc(m.state):''}</small></div>`).join('')||'<p class="hint">No APRS messages yet.</p>';
+ if(atEnd)box.scrollTop=box.scrollHeight;
+ $('aprs-heard').innerHTML=a.heard.map(h=>`<div style="padding:4px 0;border-bottom:1px solid var(--rule)"><b>${esc(h.call)}</b> · ${ago(h.ago)} ago${h.km!=null?' · '+h.km+' km '+h.deg+'°':''}${h.direct?' · direct':''}<br><small class="muted">${esc(h.path)}${h.comment?' · '+esc(h.comment):''}</small></div>`).join('')||'<p class="hint">Nothing heard yet.</p>';
+ aprsSounds(a);
+ if(aprsTab)drawAprsMap(a);
+ if(!aprsBuilt){aprsBuilt=true;const c=a.cfg;$('aprs-call').value=c.callsign||'';setPath(c.path||'');$('aprs-icons').value=c.map_icons===false?'0':'1';
+  $('aprs-beacon').checked=!!c.beacon;$('aprs-interval').value=c.interval_min;$('aprs-lat').value=c.lat??'';$('aprs-lon').value=c.lon??'';
+  $('aprs-symbol').value=c.symbol||'/-';$('aprs-comment').value=c.comment||'';$('aprs-level').value=c.tx_level_db??6;$('aprs-sounds').checked=c.sounds!==false;}}
+// v0.9.249: the map -- OpenStreetMap through Leaflet when the phone has the
+// internet; without it, a range-and-bearing plot around this station.
+let LMAP=null,LMK={},lTried=false,lFail=false,lFit=false;
+function loadLeaflet(){if(lTried)return;lTried=true;
+ const css=document.createElement('link');css.rel='stylesheet';css.href='https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css';document.head.appendChild(css);
+ const js=document.createElement('script');js.src='https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js';
+ js.onload=()=>{if(S&&S.aprs)drawAprsMap(S.aprs);};js.onerror=()=>{lFail=true;if(S&&S.aprs)drawAprsMap(S.aprs);};
+ document.head.appendChild(js);setTimeout(()=>{if(!window.L){lFail=true;if(S&&S.aprs)drawAprsMap(S.aprs);}},8000);}
+// v0.9.253: APRS symbols (aprs.fi set, github.com/hessu/aprs-symbols) or dots
+function symCell(sym){if(!sym||sym.length<2)return null;const t=sym[0],i=sym.charCodeAt(1)-33;if(i<0||i>=94)return null;
+ let sheet=t==='/'?0:1,ov=null;if(t!=='/'&&t!=='\\'){if(!/[0-9A-Z]/.test(t))return null;const j=t.charCodeAt(0)-33;ov=[Math.floor(j/16),j%16];}
+ return {sheet,r:Math.floor(i/16),c:i%16,ov};}
+function symHtml(sym){const q=symCell(sym);if(!q)return null;
+ const bg=(sh,r,c)=>`<span style="position:absolute;inset:0;background:url(/aprs-sym/aprs-symbols-24-${sh}@2x.png) -${c*24}px -${r*24}px/384px 144px no-repeat"></span>`;
+ return `<span style="position:relative;display:block;width:24px;height:24px">${bg(q.sheet,q.r,q.c)}${q.ov?bg(2,q.ov[0],q.ov[1]):''}</span>`;}
+function symSvg(x,y,sym){const q=symCell(sym);if(!q)return null;
+ const one=(sh,r,c)=>`<svg x="${(x-12).toFixed(1)}" y="${(y-12).toFixed(1)}" width="24" height="24" viewBox="${c*24} ${r*24} 24 24"><image href="/aprs-sym/aprs-symbols-24-${sh}@2x.png" width="384" height="144"/></svg>`;
+ return one(q.sheet,q.r,q.c)+(q.ov?one(2,q.ov[0],q.ov[1]):'');}
+let LMODE=null;
+function drawAprsMap(a){const box=$('aprs-map'),c=a.cfg,pts=a.heard.filter(h=>h.lat!=null),icons=c.map_icons!==false;
+ const me=(c.lat!=null&&c.lon!=null)?{lat:c.lat,lon:c.lon}:null;
+ $('aprs-map-note').textContent=(pts.length?pts.length+' station(s) with a position':'No positions heard yet.')+' Tap the map to set your own position.';
+ if(!lTried)loadLeaflet();
+ if(window.L&&!lFail){
+  if(!LMAP){box.innerHTML='';LMAP=L.map(box,{attributionControl:true});
+   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:18,attribution:'&copy; OpenStreetMap contributors · symbols aprs.fi'}).addTo(LMAP);
+   LMAP.setView(me?[me.lat,me.lon]:[14.6,121.0],me?11:9);
+   LMAP.on('click',e=>setLatLon(e.latlng.lat,e.latlng.lng));}
+  if(LMODE!==icons){Object.keys(LMK).forEach(k=>{LMAP.removeLayer(LMK[k]);delete LMK[k];});LMODE=icons;}
+  const seen={};
+  const put=(k,lat,lon,html,col,sym)=>{seen[k]=1;if(LMK[k]){LMK[k].setLatLng([lat,lon]).setPopupContent(html);return;}
+   const lbl=k==='*me'?(a.mycall||'me'):k;const ih=icons?symHtml(sym):null;
+   const m=ih?L.marker([lat,lon],{icon:L.divIcon({html:ih,className:'',iconSize:[24,24],iconAnchor:[12,12]})})
+             :L.circleMarker([lat,lon],{radius:k==='*me'?8:6,color:col,fillColor:col,fillOpacity:.8,weight:2});
+   LMK[k]=m.bindPopup(html).bindTooltip(lbl,{permanent:true,direction:'right',offset:[ih?12:6,0]}).addTo(LMAP);};
+  if(me)put('*me',me.lat,me.lon,'<b>'+esc(a.mycall||'This station')+'</b>','#2563a6',c.symbol);
+  pts.forEach(h=>put(h.call,h.lat,h.lon,'<b>'+esc(h.call)+'</b><br>'+ago(h.ago)+' ago'+(h.km!=null?' · '+h.km+' km '+h.deg+'°':'')+(h.comment?'<br>'+esc(h.comment):'')+'<br><small>'+esc(h.path)+'</small>',h.direct?'#2f8a4e':'#c27a0a',h.sym));
+  Object.keys(LMK).forEach(k=>{if(!seen[k]){LMAP.removeLayer(LMK[k]);delete LMK[k];}});
+  if(!lFit&&(pts.length||me)){const ll=pts.map(h=>[h.lat,h.lon]);if(me)ll.push([me.lat,me.lon]);
+   if(ll.length>1){LMAP.fitBounds(ll,{padding:[30,30],maxZoom:13});lFit=true;}}
+  setTimeout(()=>LMAP.invalidateSize(),50);return;}
+ if(!lFail){box.innerHTML='<p class="hint" style="padding:12px">Loading the map...</p>';return;}
+ // no internet: range and bearing around this station
+ if(!me){box.innerHTML='<p class="hint" style="padding:12px">No map tiles (no internet). Set this station\'s latitude and longitude below to see a range-and-bearing plot.</p>';return;}
+ const near=pts.filter(h=>h.km!=null);const maxk=Math.max(5,...near.map(h=>h.km));
+ const step=[5,10,20,25,50,100,200,500].find(x=>maxk/x<=4)||1000;const R=Math.ceil(maxk/step)*step;
+ let g='<svg viewBox="-170 -170 340 340" width="100%" height="100%" style="font:10px system-ui">';
+ for(let r=step;r<=R;r+=step){const rr=150*r/R;g+=`<circle r="${rr}" fill="none" stroke="var(--rule)"/><text x="3" y="${-rr+11}" fill="var(--muted)">${r} km</text>`;}
+ g+='<text x="-4" y="-156" fill="var(--muted)">N</text>'+((icons&&symSvg(0,0,c.symbol))||'<circle r="4" fill="#2563a6"/>');
+ const used=[];
+ near.forEach(h=>{const rr=150*h.km/R,t=h.deg*Math.PI/180,x=rr*Math.sin(t),y=-rr*Math.cos(t),col=h.direct?'#2f8a4e':'#c27a0a';
+  let ly=y+3;while(used.some(u=>Math.abs(u[0]-x)<70&&Math.abs(u[1]-ly)<11))ly+=11;used.push([x,ly]);
+  const mark=(icons&&symSvg(x,y,h.sym))||`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="${col}"/>`;
+  g+=`<g><title>${esc(h.call)} ${h.km} km ${h.deg}°</title>${mark}<text x="${(x+(icons?13:6)).toFixed(1)}" y="${ly.toFixed(1)}" fill="var(--ink)">${esc(h.call)}</text></g>`;});
+ box.innerHTML=g+'</svg>';$('aprs-map-note').textContent=near.length+' station(s) -- no internet: range and bearing from this station';}
+$('b-aprs-onoff').onclick=()=>act(S&&S.aprs&&S.aprs.cfg.enabled?'aprs_off':'aprs_on');
+$('b-aprs-send').onclick=()=>{const to=$('aprs-to').value.trim(),t=$('aprs-text').value.trim();if(to&&t){act('aprs_send',{to,text:t});$('aprs-text').value='';aprsCount();}};
+$('aprs-text').onkeydown=e=>{if(e.key==='Enter')$('b-aprs-send').click();};
+// v0.9.252: how much room is left in one APRS message (67 characters)
+function aprsCount(){const n=$('aprs-text').value.length,left=67-n,c=$('aprs-count');
+ c.textContent=left+' left';c.style.color=left<=0?'var(--bad)':left<=10?'var(--warn)':'';}
+$('aprs-text').addEventListener('input',aprsCount);
+$('b-aprs-bot').onclick=()=>{$('aprs-to').value='DX1PRD-1';$('aprs-text').focus();};
+$('b-aprs-save').onclick=()=>act('aprs_save',{callsign:$('aprs-call').value.trim(),path:getPath(),map_icons:$('aprs-icons').value==='1',
+ beacon:$('aprs-beacon').checked,interval_min:$('aprs-interval').value,lat:$('aprs-lat').value.trim(),lon:$('aprs-lon').value.trim(),
+ symbol:$('aprs-symbol').value,comment:$('aprs-comment').value,tx_level_db:$('aprs-level').value,sounds:$('aprs-sounds').checked});
+$('b-aprs-beaconnow').onclick=()=>act('aprs_beacon',{lat:$('aprs-lat').value.trim(),lon:$('aprs-lon').value.trim()});
+$('b-aprs-gps').onclick=()=>{const n=$('aprs-gps-near');n.style.color='var(--warn)';
+ if(!navigator.geolocation||!window.isSecureContext){
+  n.textContent='Phones give their location only to secure (https) pages, and this page is plain http on your own network. Instead: tap your location on the map above (it fills these boxes), or type the numbers from a map app.';
+  $('aprs-map').scrollIntoView({behavior:'smooth',block:'center'});return;}
+ n.textContent='Asking the phone for its location...';
+ navigator.geolocation.getCurrentPosition(p=>{setLatLon(p.coords.latitude,p.coords.longitude);n.style.color='';n.textContent='Got it -- press Save APRS settings.';},
+  e=>{n.textContent='No location: '+e.message+' -- tap your location on the map instead.';},{enableHighAccuracy:true,timeout:15000});};
+// v0.9.253: tap the map to set this station's position
+function setLatLon(la,lo){$('aprs-lat').value=la.toFixed(4);$('aprs-lon').value=lo.toFixed(4);
+ const n=$('aprs-gps-near');n.style.color='';n.textContent='Position '+la.toFixed(4)+', '+lo.toFixed(4)+' -- press Save APRS settings to keep it.';}
+const PATHS=['WIDE1-1','WIDE1-1,WIDE2-1','WIDE1-1,WIDE2-2',''];
+function setPath(v){v=(v||'').toUpperCase().replace(/\s/g,'');if(PATHS.includes(v)){$('aprs-pathsel').value=v;$('aprs-path').hidden=true;}
+ else{$('aprs-pathsel').value='*';$('aprs-path').hidden=false;$('aprs-path').value=v;}}
+function getPath(){const v=$('aprs-pathsel').value;return v==='*'?$('aprs-path').value.trim():v;}
+$('aprs-pathsel').onchange=()=>{$('aprs-path').hidden=$('aprs-pathsel').value!=='*';};
 function openConv(p){openPeer=p;$('chat-list').hidden=true;$('chat-conv').hidden=false;$('conv-title').textContent=p==='*NET'?'NET room':p;renderChat();$('msgs').scrollTop=1e9;}
 $('b-back').onclick=()=>{openPeer=null;$('chat-list').hidden=false;$('chat-conv').hidden=true;};
 $('b-newpeer').onclick=()=>{const p=$('newpeer').value.trim().toUpperCase();if(p){$('newpeer').value='';openConv(p);}};

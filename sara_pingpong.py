@@ -114,6 +114,8 @@ import session_stats
 import gauges
 import chat
 import chat_window
+import aprs_engine       # v0.9.248: APRS (Direwolf receives, SARA FM sends)
+import aprs_window
 import ax25_term          # v0.9.90: SARA Terminal
 import term_core          # v0.9.192: the same terminal, without a window
 import term_window
@@ -486,6 +488,12 @@ class App(tk.Tk):
                                     store_path=os.path.join(self._chat_dir(), "sara_chat.json"),
                                     files_dir=os.path.join(self._chat_dir(), "chat_files"))
         self.chat_win = None
+        # v0.9.248: APRS on the same radio (aprs_engine.py) -- off until switched on
+        self.aprs = aprs_engine.AprsStation(app_dir(), app_dir(),
+                                            lambda m: self.after(0, lambda: self._log(m)),
+                                            lambda: self.call_var.get(), self._aprs_transmit)
+        self.aprs_win = None
+        self.after(2000, lambda: App._aprs_sound_tick(self))      # v0.9.252
         # v0.9.39: chat drives Auto speed like Winlink traffic does
         self.chat.report_fn = self._chat_report
         self.chat.on_report = self._chat_on_report
@@ -1069,6 +1077,7 @@ class App(tk.Tk):
         mb.add_command(label="Chat", command=self.open_chat)            # CQ / Check in are in the window
         self._chat_menu_index = mb.index("end")
         mb.add_command(label="Terminal", command=self.open_terminal)
+        mb.add_command(label="APRS", command=self.open_aprs)               # v0.9.248
         hp = tk.Menu(mb, tearoff=0)
         hp.add_command(label="Quick Start (gateway)", command=lambda: self._open_doc("QUICKSTART_GATEWAY.txt"))
         hp.add_command(label="README", command=lambda: self._open_doc("README.md"))
@@ -3481,6 +3490,7 @@ class App(tk.Tk):
             seen=getattr(self.engine, "_last_sara_evidence", None))
         self.engine.relay_give_up = self.relay_watch.give_up
         self.status_var.set(f"Running — {ofdm.SAMPLE_RATE} Hz")
+        App._aprs_attach(self)                                  # v0.9.248
         self.connect_btn.configure(text="Stop")
         self._update_mode_controls()
         if not self.bridge:
@@ -3490,6 +3500,14 @@ class App(tk.Tk):
         self._log(f"Started. {ofdm.NUM_CARRIERS} subcarriers, "
                    f"{ofdm.GROSS_BPS if hasattr(ofdm, 'GROSS_BPS') else ''}"
                    f" version {ofdm.VERSION}")
+        if sys.platform.startswith("linux"):
+            # v0.9.247 (DW3IRF, 23 Dec): a Stop/Start from the page ran on at
+            # the RA-Board's factory levels -- only the program's own start
+            # put the kept levels back. Each start of the modem does it now.
+            try:
+                App._mixer_tick(self, True, again=False)
+            except Exception:
+                pass
         if vara_mode.is_auto(App._modem_mode(self)):            # v0.9.199
             App._door_open(self)
 
@@ -5591,6 +5609,36 @@ class App(tk.Tk):
     QUIETER_ASK_S = 60.0
     QUIETER_MIN_LEVEL = 0.05
 
+    # v0.9.247: no sound at all from the radio while a reply was due
+    SILENT_AFTER = 2            # timeouts in a row before saying so
+    SILENT_REPEAT_S = 300.0
+
+    def _check_silent_radio(self, target: str, now: float = None):
+        e = getattr(self, "engine", None)
+        if e is None or not hasattr(e, "raw_peak_between"):
+            return
+        now = time.time() if now is None else now
+        t0 = getattr(e, "_last_tx_end", 0.0) + 0.3
+        if now - t0 < 1.0:
+            return
+        peak = e.raw_peak_between(t0, now)
+        silent = peak is None or peak < e.SILENT_RAW_DBFS
+        self._silent_count = (getattr(self, "_silent_count", 0) + 1) if silent else 0
+        if not silent:
+            self._radio_silent = None
+            return
+        if self._silent_count < self.SILENT_AFTER:
+            return
+        level = "no audio at all" if peak is None else f"loudest {peak:.0f} dBFS before RX gain"
+        self._radio_silent = {"t": now, "target": target, "peak": peak}
+        if now - getattr(self, "_silent_said", 0.0) >= self.SILENT_REPEAT_S:
+            self._silent_said = now
+            self._log(f"NO SOUND FROM THE RADIO while waiting for {target}'s reply ({level}, "
+                      f"{self._silent_count} pings in a row) -- not even a squelch burst. If you hear "
+                      f"{target} answer on another radio, its audio is not reaching SARA FM: check this "
+                      f"radio's volume knob, the RX audio cable at the radio and at the interface, and "
+                      f"the interface's RX pot.")
+
     def _check_clipped_reply(self, seq: int, target: str):
         sent = getattr(self, "_ping_sent_t", {}).pop(seq, None)
         last = getattr(self, "_garbled_last_t", 0.0)
@@ -5667,6 +5715,7 @@ class App(tk.Tk):
             del self.outstanding[seq]
             self._log(f"TIMEOUT  seq={seq} — no pong from {target}")
             App._check_clipped_reply(self, seq, target)
+            App._check_silent_radio(self, target)               # v0.9.247
             w = self._ping_window(open_it=False)
             if w is not None and seq == self._ping_win_seq:
                 w.set_timeout()
@@ -7389,6 +7438,8 @@ class App(tk.Tk):
         elif msg.msg_type == proto.MSG_PONG:
             self_heard = bool(my_call) and msg.from_call.upper() == my_call
             tag = "  [own TX heard locally]" if self_heard else ""
+            if not self_heard:
+                self._silent_count, self._radio_silent = 0, None      # v0.9.247
             self._log(f"RX PONG  seq={msg.seq}  {msg.from_call} -> {msg.to_call}  "
                        f"{self._signal_str(frame)}  [{mod_name}]{tag}{self._fec_note(frame)}")
             if msg.seq in self.outstanding:
@@ -7814,6 +7865,12 @@ class App(tk.Tk):
         self.chat_win.show_conversation(self.chat_win.current)
         self._update_chat_button()
 
+    def open_aprs(self):                                        # v0.9.248
+        if self.aprs_win is None or not self.aprs_win.winfo_exists():
+            self.aprs_win = aprs_window.AprsWindow(self)
+        self.aprs_win.deiconify()
+        self.aprs_win.lift()
+
     def _chat_net(self, kind: str):
         self.open_chat()
         self.chat_win._net(kind)
@@ -7882,6 +7939,82 @@ class App(tk.Tk):
         if d["type"] == chat.T_CHUNKS:
             return sum(len(x[3]) for x in d["pieces"])
         return 0
+
+    # ── APRS (v0.9.248) ───────────────────────────────────────────────
+    def _aprs_attach(self):
+        """Each start of the modem: hand the radio audio to APRS, and start
+        Direwolf if APRS is switched on and not running yet."""
+        a = getattr(self, "aprs", None)
+        if a is None or self.engine is None:
+            return
+        if not a.cfg.get("enabled"):
+            self.engine.on_rx_audio = None
+            return
+        self.engine.on_rx_audio = a.feed
+        if not a.running():
+            a.stop()
+            err = a.start()
+            if err:
+                self._log(err)
+
+    APRS_BEEPS = {"digi": [(1320, 110)], "ack": [(660, 110), (990, 110)],
+                  "msg": [(880, 110), (880, 110), (880, 110)]}
+
+    def _aprs_sound_tick(self):
+        """v0.9.252: the APRS beeps on this PC (the phone page plays its own)."""
+        try:
+            a = getattr(self, "aprs", None)
+            if a is not None:
+                ev = dict(a.events)
+                last = getattr(self, "_aprs_ev_seen", None)
+                self._aprs_ev_seen = ev
+                if last is not None and a.cfg.get("sounds", True) and sys.platform == "win32":
+                    for kind in ("msg", "ack", "digi"):
+                        if ev.get(kind, 0) > last.get(kind, 0):
+                            tones = self.APRS_BEEPS[kind]
+                            threading.Thread(target=App._play_beeps, args=(tones,), daemon=True).start()
+                            break
+        except Exception:
+            pass
+        try:
+            self.after(700, lambda: App._aprs_sound_tick(self))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _play_beeps(tones):
+        try:
+            import winsound
+            for f, ms in tones:
+                winsound.Beep(int(f), int(ms))
+                time.sleep(0.05)
+        except Exception:
+            pass
+
+    def _aprs_enable(self, on: bool):
+        a = self.aprs
+        a.set(enabled=bool(on))
+        if on:
+            if self.engine is None:
+                self._log("APRS switched on -- it starts with the modem (press Start).")
+            App._aprs_attach(self)
+        else:
+            if self.engine is not None:
+                self.engine.on_rx_audio = None
+            a.stop()
+            self._log("APRS switched off.")
+
+    def _aprs_transmit(self, make_audio) -> bool:
+        """APRS packets wait for the modem's own traffic: never inside a VARA
+        session or a running SARA session, never over a busy channel."""
+        e = self.engine
+        if e is None or getattr(self, "vara", None) is not None:
+            return False
+        a = self.aprs
+        # v0.9.250: only a real session holds APRS back (connected-mode frames,
+        # sent or heard, in the last 20 s) -- not another station's SARA beacon
+        session = lambda: time.time() - getattr(self, "_last_session_activity", -1e9) < 20.0
+        return bool(e.transmit_audio(make_audio, busy=lambda: session() or a.channel_busy()))
 
     def _chat_transmit(self, payload: bytes, peer, attempt: int, on_sent) -> bool:
         if self._chat_remote_on:
@@ -8733,6 +8866,10 @@ class App(tk.Tk):
     def destroy(self):
         try:
             self.chat.save()
+        except Exception:
+            pass
+        try:                                                    # v0.9.248
+            self.aprs.stop()
         except Exception:
             pass
         self._save_speed_memory()

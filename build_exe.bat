@@ -40,7 +40,7 @@ echo === Building %VER% ===
 if exist build rmdir /s /q build
 if exist dist\SARA-FM rmdir /s /q dist\SARA-FM
 %PY% -m PyInstaller --noconfirm --clean --onedir --console --name SARA-FM ^
-  --hidden-import hid --hidden-import serial --hidden-import serial.tools.list_ports --hidden-import fec_cc --hidden-import session_stats --hidden-import clock_stats --hidden-import caller_levels --hidden-import ping_window --hidden-import gauges --hidden-import chat --hidden-import chat_window --hidden-import ax25_term --hidden-import term_window --hidden-import term_core --hidden-import update_check --hidden-import baseline --hidden-import vara_mode --hidden-import vara_door --hidden-import vara_ping --hidden-import verityrf_setup --hidden-import verityrf_setup_window --hidden-import gateway_role --hidden-import radio_lock --hidden-import ptt_server --hidden-import second_radio --hidden-import tomllib ^
+  --hidden-import hid --hidden-import serial --hidden-import serial.tools.list_ports --hidden-import fec_cc --hidden-import session_stats --hidden-import clock_stats --hidden-import caller_levels --hidden-import ping_window --hidden-import gauges --hidden-import chat --hidden-import chat_window --hidden-import ax25_term --hidden-import term_window --hidden-import term_core --hidden-import update_check --hidden-import baseline --hidden-import vara_mode --hidden-import vara_door --hidden-import vara_ping --hidden-import verityrf_setup --hidden-import verityrf_setup_window --hidden-import gateway_role --hidden-import radio_lock --hidden-import ptt_server --hidden-import second_radio --hidden-import aprs_afsk --hidden-import aprs_engine --hidden-import aprs_window --hidden-import aprs_map --hidden-import tomllib ^
   --exclude-module test_offline --exclude-module reedsolo ^
   sara_pingpong.py || goto :fail
 
@@ -50,6 +50,23 @@ copy /y LICENSE dist\SARA-FM\LICENSE.txt >nul
 copy /y BPQ32.cfg.example dist\SARA-FM\ >nul
 copy /y QUICKSTART_GATEWAY.txt dist\SARA-FM\ >nul
 copy /y "SARA-FM Selftest.bat" dist\SARA-FM\ >nul
+
+REM v0.9.253: APRS map symbols (aprs.fi set, github.com/hessu/aprs-symbols)
+mkdir dist\SARA-FM\aprs_symbols 2>nul
+xcopy /y /q "aprs_symbols\*" dist\SARA-FM\aprs_symbols\ >nul
+
+REM v0.9.248: APRS -- Direwolf decodes, fed by SARA FM. Put the contents of Direwolf's
+REM Windows release zip (https://github.com/wb2osz/direwolf/releases) in a "direwolf"
+REM folder next to this file. Direwolf is GPL-2.0-or-later; it runs as its own program.
+if not exist "direwolf\direwolf.exe" goto :nodw
+mkdir dist\SARA-FM\direwolf 2>nul
+xcopy /y /e /q "direwolf\*" dist\SARA-FM\direwolf\ >nul
+if not exist "dist\SARA-FM\direwolf\SOURCE.txt" echo Dire Wolf, GPL-2.0-or-later. Source: https://github.com/wb2osz/direwolf> dist\SARA-FM\direwolf\SOURCE.txt
+echo Direwolf included for APRS.
+goto :dwdone
+:nodw
+echo WARNING: no direwolf\direwolf.exe next to build_exe.bat -- APRS will say Direwolf is missing.
+:dwdone
 
 REM v0.9.202: VerityRF's engine goes in with SARA FM, so VARA FM works out of the
 REM box (Auto / VARA modes). Put the engine-only verityrf-windows-x86_64.zip's
