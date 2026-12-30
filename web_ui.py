@@ -182,6 +182,17 @@ def aprs_view(app):
         return None
 
 
+def packet_view(app):
+    """v0.9.255: the Packet tab's state, or None where SARA FM has no packet."""
+    p = getattr(app, "packet", None)
+    if p is None:
+        return None
+    try:
+        return p.snapshot()
+    except Exception:
+        return None
+
+
 def pi_warnings(app, platform=None) -> list:
     """v0.9.245: the settings that silently break VARA on a Pi, shown on the
     page for as long as they stay that way (DW3IRF lost VARA to each one)."""
@@ -471,6 +482,7 @@ class WebUI:
             "chat": self._chat_snapshot(),
             "term": self._term_snapshot(),
             "aprs": aprs_view(a),                       # v0.9.248
+            "packet": packet_view(a),                   # v0.9.255
             "notices": notices,
             "headless": self.headless,
             "warnings": pi_warnings(a),
@@ -747,6 +759,17 @@ class WebUI:
         elif name in ("aprs_on", "aprs_off"):          # v0.9.248
             import sara_pingpong
             sara_pingpong.App._aprs_enable(a, name == "aprs_on")
+        elif name in ("packet_on", "packet_off"):      # v0.9.255
+            import sara_pingpong
+            if name == "packet_on" and isinstance(args, dict) and args:
+                keys = ("port_1200", "use_2400", "port_2400", "centre_2400", "tx_level_db", "remote")
+                if sara_pingpong.App._packet_save(a, **{k: args[k] for k in keys if k in args}):
+                    return
+            sara_pingpong.App._packet_enable(a, name == "packet_on")
+        elif name == "packet_save":
+            import sara_pingpong
+            keys = ("port_1200", "use_2400", "port_2400", "centre_2400", "tx_level_db", "remote")
+            sara_pingpong.App._packet_save(a, **{k: args[k] for k in keys if k in args})
         elif name == "aprs_save":
             keys = ("callsign", "path", "beacon", "lat", "lon", "symbol", "comment", "interval_min", "tx_level_db",
                     "sounds", "map_icons")
@@ -981,7 +1004,7 @@ class WebUI:
 ACTIONS = {"start", "stop", "drop_link", "ping", "version", "tune", "tune_tx", "tune10", "tx_anyway", "target", "save_target",
            "term_connect", "term_disconnect", "term_send",
            "set", "levels", "refresh_devices", "test_ptt", "save_report", "record", "chat_send",
-           "chat_net", "chat_read", "dismiss", "aprs_on", "aprs_off", "aprs_save", "aprs_send", "aprs_beacon", "aprs_read", "show_window", "hide_window", "quit",
+           "chat_net", "chat_read", "dismiss", "aprs_on", "aprs_off", "aprs_save", "aprs_send", "aprs_beacon", "aprs_read", "packet_on", "packet_off", "packet_save", "show_window", "hide_window", "quit",
            "check_verityrf", "vara_ping", "vara_tune", "restart_app", "reboot_pi", "mixer_put_back", "mixer_keep"}
 
 
@@ -1060,6 +1083,7 @@ max-height:60vh;overflow:auto}
  <button role="tab" data-tab="chat">Chat <span id="unread" class="badge" hidden></span></button>
  <button role="tab" data-tab="term">Terminal</button>
  <button role="tab" data-tab="aprs">APRS <span id="aunread" class="badge" hidden></span></button>
+ <button role="tab" data-tab="packet">Packet</button>
  <button role="tab" data-tab="log">Log</button>
  <button role="tab" data-tab="setup">Setup</button>
 </nav>
@@ -1195,6 +1219,35 @@ max-height:60vh;overflow:auto}
  </div>
 </section>
 
+<section id="tab-packet" hidden>
+ <div class="card">
+  <div class="row"><b id="pk-state" style="align-self:center">Packet is off</b>
+   <button id="b-pk-onoff" class="primary" style="flex:0 0 130px">Switch on</button></div>
+  <div class="hint">Packet 1200 and 2400 on this radio, in place of UZ7HO: Winlink Express (Packet), LinBPQ or BPQ32
+   connect to the KISS TCP ports below. 1200 works with UZ7HO 1200 and radios with a built-in TNC; 2400 is UZ7HO's
+   "AFSK AX.25 2400bd". SARA FM sends only when no Winlink session is on the air.</div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">Ports</h2>
+  <div id="pk-ports" style="font-size:14px"></div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">Monitor</h2>
+  <div id="pk-mon" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;max-height:300px;overflow-y:auto;white-space:pre"></div>
+ </div>
+ <div class="card">
+  <h2 style="margin:0 0 6px;font-size:17px">Packet settings</h2>
+  <label>1200 baud KISS TCP port</label><input type="number" id="pk-p1200" min="1024" max="65535" style="max-width:120px">
+  <label><input type="checkbox" id="pk-use2400"> 2400 baud KISS TCP port</label><input type="number" id="pk-p2400" min="1024" max="65535" style="max-width:120px">
+  <label>2400 centre frequency (Hz) -- the same as the centre box in UZ7HO (PAREDN: 1700)</label>
+  <input type="number" id="pk-centre" min="1100" max="2300" step="5" style="max-width:120px">
+  <label>Packet TX level (dB from the TX level; louder if the far station misses you)</label>
+  <input type="number" id="pk-level" min="-20" max="12" step="1" style="max-width:120px">
+  <label><input type="checkbox" id="pk-remote"> Allow programs on other computers (KISS has no password)</label>
+  <div class="row" style="margin-top:8px"><button id="b-pk-save" class="primary">Save packet settings</button></div>
+ </div>
+</section>
+
 <section id="tab-log" hidden><div class="card"><div class="row" style="margin-bottom:8px">
 <button class="btn" id="b-report">Save report</button>
 <span class="muted" id="report-note">this run's log and station details, as one file to send</span>
@@ -1248,7 +1301,7 @@ $('b-report').onclick=async()=>{const n=$('report-note');n.textContent='saving..
  if(S.report_error){n.textContent='could not save the report: '+S.report_error;return;}
  n.innerHTML='<a href="/report" download>download the report</a> - send this file for a test report';};
 document.querySelectorAll('[role=tab]').forEach(t=>t.onclick=()=>{document.querySelectorAll('[role=tab]').forEach(x=>x.setAttribute('aria-selected',x===t));
- ['radio','chat','term','aprs','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);
+ ['radio','chat','term','aprs','packet','log','setup'].forEach(n=>$('tab-'+n).hidden=n!==t.dataset.tab);if(t.dataset.tab==='setup')buildSetup(true);
  aprsTab=t.dataset.tab==='aprs';if(aprsTab)aprsBuilt=false;});
 // v0.9.111: the Ping window's picture, drawn as SVG so it works on a phone.
 // The colours and wording come from the state, which gets them from tuning.py
@@ -1356,7 +1409,7 @@ function render(){const s=S;if(!s)return;
   +(mx.put_back?`<button onclick="act('mixer_put_back')">Put the levels back</button> `:'')
   +`<button onclick="if(confirm('Keep the RA-Board\'s levels as they are now? SARA FM will put them back to these after a replug or reboot.'))act('mixer_keep')">Keep these levels</button></div></div>`:'')
   +(s.warnings||[]).map(w=>`<div class="notice warning">${esc(w)}</div>`).join('')+s.notices.map(n=>`<div class="notice ${n.kind}">${esc(n.text)}</div>`).join('')+(s.notices.length?'<button onclick="act(\'dismiss\')">Dismiss</button>':'');
- renderChat();renderTerm();renderAprs();if(!setupBuilt)buildSetup(false);
+ renderChat();renderTerm();renderAprs();renderPacket();if(!setupBuilt)buildSetup(false);
  const wb=s.platform==='win32';$('winbtns').hidden=!wb;$('winhint').hidden=!wb;
  if(wb){$('b-win').textContent=s.window_shown?'Hide window on the PC':'Show window on the PC';}
  const pw=s.power||{},lx=String(s.platform||'').startsWith('linux');$('pibtns').hidden=!lx;$('pihint').hidden=!lx;
@@ -1496,6 +1549,24 @@ function drawAprsMap(a){const box=$('aprs-map'),c=a.cfg,pts=a.heard.filter(h=>h.
   const mark=(icons&&symSvg(x,y,h.sym))||`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="${col}"/>`;
   g+=`<g><title>${esc(h.call)} ${h.km} km ${h.deg}°</title>${mark}<text x="${(x+(icons?13:6)).toFixed(1)}" y="${ly.toFixed(1)}" fill="var(--ink)">${esc(h.call)}</text></g>`;});
  box.innerHTML=g+'</svg>';$('aprs-map-note').textContent=near.length+' station(s) -- no internet: range and bearing from this station';}
+// v0.9.255: packet 1200 / 2400
+let pkBuilt=false;
+function pkArgs(){return {port_1200:$('pk-p1200').value,use_2400:$('pk-use2400').checked,port_2400:$('pk-p2400').value,
+ centre_2400:$('pk-centre').value,tx_level_db:$('pk-level').value,remote:$('pk-remote').checked};}
+function renderPacket(){const p=S.packet;if(!p){$('pk-state').textContent='Packet is not available in this version';return;}
+ const on=p.cfg.enabled;$('b-pk-onoff').textContent=on?'Switch off':'Switch on';
+ $('pk-state').textContent=!on?'Packet is off':(p.decoder?'Packet on -- listening':'Packet on -- receive starts with the modem (Start)');
+ $('pk-ports').innerHTML=['1200','2400'].map(b=>{const x=p.ports[b];
+  if(b==='2400'&&!p.cfg.use_2400)return '<div><b>2400</b>: off</div>';
+  if(x.err)return `<div><b>${b}</b>: not open -- ${esc(x.err)}</div>`;
+  if(!x.open)return `<div><b>${b}</b>: port ${x.port} (opens when packet is on)</div>`;
+  return `<div><b>${b}</b>: port ${x.port} open · ${x.clients} program(s) connected · ${x.rx} heard · ${x.tx} sent</div>`;}).join('')
+  +'<p class="hint">LinBPQ / BPQ32: a KISS port with IPADDR 127.0.0.1 and the TCPPORT above. Winlink Express: Packet Winlink, KISS over TCP.</p>';
+ $('pk-mon').innerHTML=p.monitor.map(m=>`<div style="color:${m.dir==='TX'?'var(--good,#1f6f3f)':'inherit'}">${m.dir} ${m.baud} ${esc(m.text)}</div>`).join('')||'<span class="muted">Nothing heard or sent yet.</span>';
+ if(!pkBuilt){pkBuilt=true;const c=p.cfg;$('pk-p1200').value=c.port_1200;$('pk-use2400').checked=!!c.use_2400;
+  $('pk-p2400').value=c.port_2400;$('pk-centre').value=c.centre_2400;$('pk-level').value=c.tx_level_db;$('pk-remote').checked=!!c.remote;}}
+$('b-pk-onoff').onclick=()=>{const on=S&&S.packet&&S.packet.cfg.enabled;act(on?'packet_off':'packet_on',on?{}:pkArgs());};
+$('b-pk-save').onclick=()=>act('packet_save',pkArgs());
 $('b-aprs-onoff').onclick=()=>act(S&&S.aprs&&S.aprs.cfg.enabled?'aprs_off':'aprs_on');
 $('b-aprs-send').onclick=()=>{const to=$('aprs-to').value.trim(),t=$('aprs-text').value.trim();if(to&&t){act('aprs_send',{to,text:t});$('aprs-text').value='';aprsCount();}};
 $('aprs-text').onkeydown=e=>{if(e.key==='Enter')$('b-aprs-send').click();};

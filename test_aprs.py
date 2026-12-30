@@ -125,7 +125,7 @@ for _ in range(8):
     st.tick(); st._tx_q.clear(); clock[0] += 300
 check("given up after 5 tries without an ack", m3["state"] == "no ack" and m3["tries"] == 5, str(m3))
 # beacon
-st.set(beacon=True)
+st.set(beacon=True, enabled=True)   # v0.9.255: beacons only while APRS is on
 check("switching the beacon on sends one soon", st.next_beacon <= clock[0] + 15)
 clock[0] += 20; st._tx_q.clear(); st.tick()
 check("beacon sent with the station's position", st._tx_q and st._tx_q[-1][0].startswith("=1441.47N/12057.49E-"),

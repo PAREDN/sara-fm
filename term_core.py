@@ -75,9 +75,13 @@ def load_settings(folder: str) -> dict:
 
 
 def save_settings(folder: str, data: dict) -> None:
+    # v0.9.261: merged into what is there -- the window's Mailbox settings
+    # live in the same file and must survive the phone's terminal saving
+    merged = load_settings(folder)
+    merged.update(data)
     try:
         with open(os.path.join(folder, SETTINGS_FILE), "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
+            json.dump(merged, fh, indent=2)
     except OSError:
         pass
 
@@ -185,13 +189,19 @@ class HeadlessTerminal:
                     "(or DX1PRD-12 via DW1IRF)")
         if getattr(self.app, "engine", None) is None:
             return "SARA FM isn't running yet -- check Settings (sound card, PTT)"
+        mux = getattr(self.app, "term", None)          # v0.9.260: the window's channels
+        if isinstance(mux, ax25_term.TermMux) and \
+                ax25_term.norm(tgt[0]) in mux.peers_in_use(except_session=self.session):
+            return (f"{ax25_term.norm(tgt[0])} is already connected on a terminal channel -- one "
+                    f"link per station")
 
         label = (target or "").strip().upper()
         self.targets = ([label] + [t for t in self.targets if t != label])[:MAX_TARGETS]
         self.save()
+        old = self.session
         self.session = ax25_term.Session(my, self.app._term_send,
                                          on_text=self._on_text, on_status=self._sys)
-        self.app.term = self.session
+        ax25_term.register(self.app, self.session, old)   # v0.9.260: beside the window's channels
         self.session.connect(tgt[0], tgt[1])
         return None
 

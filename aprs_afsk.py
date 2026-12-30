@@ -148,15 +148,16 @@ def nrzi(bits, start_mark: bool = True):
     return out
 
 
-def afsk(tones, sample_rate: int = SAMPLE_RATE, amplitude: float = 0.5) -> np.ndarray:
-    """Phase-continuous Bell 202 AFSK. Symbol edges follow the exact 1200-baud
-    clock (40 samples a bit at 48 kHz)."""
-    n_total = int(round(len(tones) * sample_rate / BAUD))
+def afsk(tones, sample_rate: int = SAMPLE_RATE, amplitude: float = 0.5,
+         baud: int = BAUD, mark_hz: float = MARK_HZ, space_hz: float = SPACE_HZ) -> np.ndarray:
+    """Phase-continuous AFSK. Symbol edges follow the exact bit clock (40
+    samples a bit at 1200 baud, 20 at 2400). Defaults: Bell 202."""
+    n_total = int(round(len(tones) * sample_rate / baud))
     freq = np.empty(n_total, dtype=np.float64)
     for k, t in enumerate(tones):
-        a = int(round(k * sample_rate / BAUD))
-        b = int(round((k + 1) * sample_rate / BAUD))
-        freq[a:b] = MARK_HZ if t else SPACE_HZ
+        a = int(round(k * sample_rate / baud))
+        b = int(round((k + 1) * sample_rate / baud))
+        freq[a:b] = mark_hz if t else space_hz
     phase = 2 * np.pi * np.cumsum(freq) / sample_rate
     return (amplitude * np.sin(phase)).astype(np.float32)
 
@@ -165,9 +166,35 @@ def modulate(frame: bytes, lead_ms: float = 300.0, tail_flags: int = 3,
              sample_rate: int = SAMPLE_RATE, amplitude: float = 0.5) -> np.ndarray:
     """One AX.25 frame (no FCS) -> audio, with lead_ms of flags in front so the
     far receiver locks on (and the transmitter has keyed up) before the data."""
-    lead_flags = max(4, int(round(lead_ms / 1000.0 * BAUD / 8)))
-    bits = hdlc_bits(with_fcs(frame), lead_flags, tail_flags)
-    return afsk(nrzi(bits), sample_rate, amplitude)
+    return modulate_frames([frame], lead_ms, tail_flags, sample_rate, amplitude)
+
+
+# v0.9.255: packet radio -- one or more frames in one transmission, at 1200
+# (Bell 202) or 2400 baud. 2400 is UZ7HO SoundModem's "AFSK AX.25 2400bd":
+# two tones 1805 Hz apart around the centre frequency set in UZ7HO (its
+# default 1700 Hz -> 797.5 / 2602.5 Hz). NRZI makes it the same either way
+# round, so which tone is "mark" doesn't matter.
+UZ7HO_2400_SHIFT = 1805.0
+
+
+def tones_for(baud: int, centre_hz: float = 1700.0):
+    if int(baud) == 2400:
+        return centre_hz - UZ7HO_2400_SHIFT / 2, centre_hz + UZ7HO_2400_SHIFT / 2
+    return MARK_HZ, SPACE_HZ
+
+
+def modulate_frames(frames, lead_ms: float = 300.0, tail_flags: int = 3,
+                    sample_rate: int = SAMPLE_RATE, amplitude: float = 0.5,
+                    baud: int = BAUD, centre_hz: float = 1700.0, gap_flags: int = 2) -> np.ndarray:
+    """Frames (no FCS) back to back after one lead of flags -- how a TNC sends
+    an AX.25 window of I-frames in a single key-up."""
+    lead_flags = max(4, int(round(lead_ms / 1000.0 * baud / 8)))
+    bits = []
+    for i, fr in enumerate(frames):
+        bits += hdlc_bits(with_fcs(fr), lead_flags if i == 0 else gap_flags,
+                          tail_flags if i == len(frames) - 1 else 0)
+    mark, space = tones_for(baud, centre_hz)
+    return afsk(nrzi(bits), sample_rate, amplitude, baud, mark, space)
 
 
 # ── KISS ────────────────────────────────────────────────────────────────
@@ -205,6 +232,24 @@ class KissReader:
             self._buf.append(b)
         # undo the escapes on what was found
         return [_unescape(f) for f in out]
+
+    def feed_all(self, data: bytes):
+        """v0.9.255: every KISS frame as (port, command, payload) -- data frames
+        (command 0) and the TNC settings (1 TXDELAY, 2 P, 3 SLOTTIME ...)."""
+        out = []
+        for b in data:
+            if b == FEND:
+                if self._in and len(self._buf) >= 1 and self._buf[0] != 0xFF:
+                    f = _unescape(bytes(self._buf))
+                    if len(f) >= 1:
+                        out.append((f[0] >> 4, f[0] & 0x0F, f[1:]))
+                self._buf.clear()
+                self._in = True
+                continue
+            if not self._in:
+                continue
+            self._buf.append(b)
+        return out
 
 
 def _unescape(f: bytes) -> bytes:

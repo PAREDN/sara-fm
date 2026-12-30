@@ -166,6 +166,185 @@ by `test_offline.py`, including a full software-only round trip
 (KISS frame → OFDM air link → KISS frame again) with no BPQ32, radio,
 or network required to verify the whole chain.
 
+## v0.9.262 — Mailbox with Bulletins and PTS (a Last Mile Gateway); calls to the terminal; right-click copy
+
+DW1IRF (29 Dec 2026): "let's add Bulletins and PTS so in case a Volunteer
+needs to setup a user station as a Last Mile Gateway, others can use it to
+leave messages as Bulletins, PTS or personal messages ... more with color",
+with EasyTerm's Mailbox as the model; an incoming connect to DW1IRF-1 (the
+terminal's call) was refused; "right click to copy text, so volunteers will
+have an easy way to relay"; and channel tabs that show new data clearly.
+
+- Mailbox message types as on a BBS: P personal (to any station -- held
+  until it connects and reads it), B bulletin (everyone can read), T PTS
+  traffic (seen only by its sender and the operator, who passes it on;
+  to PTSCENTRAL unless given). Visitor commands BPQ style: SP call / SB [to]
+  / ST [to] to send, L, LM, LB, LT to list, R n, K n (others' bulletins and
+  PTS only by their sender), H, B.
+- Mailbox window laid out like EasyTerm's: folders All / Mine / Personal /
+  Bulletins / PTS with counts and new, a toolbar (New, Reply, Forward,
+  Bulletin, PTS, Delete), Active connections, rows coloured by type (blue,
+  green, red), new ones bold, the terminal's dark colours. Messages from
+  visitors count as new for the operator, bulletins and PTS too -- he is
+  the gateway.
+- Calls to the terminal's own callsign go on the first free channel, as in
+  EasyTerm (they were refused: "it only makes outgoing connections"). All
+  channels busy: DM. (The Mailbox keeps its own callsign.)
+- A channel with new text now flashes red / yellow until it is opened;
+  "Beep on new text" in the toolbar (off by default).
+- Right-click Copy / Copy all / Select all on every screen -- channels,
+  Monitor, a message -- and Copy / Paste in the input lines; Ctrl+C too.
+- Tests: test_terminal.py 64 checks.
+
+## v0.9.261 — SARA Terminal with EasyTerm's personality: Monitor, MHeard, Mailbox
+
+DW1IRF (28 Dec 2026): "Let's add our SARA FM Terminal some personality
+similar to the UZ7HO EasyTerm. The Channel buttons a bit wider and put some
+color to it. Also a monitor channel where we can see raw SARA FM activity
+data. Mheard and it's own Mailbox."
+
+- Look: a coloured toolbar (Connect, Disconnect, MHeard, Mailbox) with the
+  terminal and Mailbox callsigns; 8 channels as in EasyTerm, as wide
+  coloured buttons -- grey idle, amber connecting, green connected, red with
+  new text, a blue frame round the one on screen -- and a Monitor button.
+- Monitor: every AX.25 frame SARA FM decodes off the air and every one it
+  sends, other stations' sessions too, EasyTerm style ("RX Fm DW1IRF To
+  DX1PRD-10 Via DW3IRF* <I S2 R1 P>  S/N +24 dB QPSK" and the text under it),
+  RX green, TX orange. On/off and Clear. (term_monitor.py; fed from the
+  bridge's receive and send paths.)
+- MHeard: who was heard -- last heard, frames, last and best S/N, mode, via,
+  last addressed to; digipeaters that repeated a frame too. Double-click
+  puts a station in Connect to.
+- Mailbox, like EasyTerm's MBX: other stations connect to its own callsign
+  (e.g. DW1IRF-1) and leave messages (S, subject, text, /EX), list and read
+  the ones left for them (L, R n), delete (K n), bye (B). It answers whenever
+  SARA FM runs, window open or not; two visitors at a time; idle visitors
+  are let go after 10 minutes. The operator switches it on, reads, replies,
+  leaves messages for a station and deletes in the Mailbox window; the
+  toolbar button turns orange with the count of new messages. Kept in
+  sara_pp_mailbox.json. (term_mailbox.py; ax25_term.Session.accept.)
+- term_core.save_settings now merges, so the phone's terminal saving its
+  callsign keeps the Mailbox settings.
+- Tests: test_terminal.py 50 checks (Monitor lines, MHeard, a visitor's
+  whole Mailbox visit over AX.25, the window).
+
+## v0.9.260 — SARA Terminal: Chat Server colours, and channels
+
+DW1IRF (28 Dec 2026), connected to DX1PRD-12: "we are getting odd looking
+characters before our Callsigns. Also can we add multiple channels ...
+similar to the EasyTerm app of UZ7HO?"
+
+- The odd characters were BPQ32 Chat Server colour codes: BPQChat puts ESC +
+  a colour byte (colour number + 10) in front of each message for a user
+  with colour on. The terminal now takes them out and shows the line in that
+  colour -- BPQChat's own table, dark colours lifted for the dark terminal.
+  Colour 0's byte is a line feed, so the codes are read before line endings
+  are touched (that was the box at the end of "Topic General"). The phone
+  page's terminal gets the clean text too.
+- Channels: four tabs, each its own AX.25 connection under the terminal's
+  one callsign -- the Chat Server on one, another station directly on
+  another, as in EasyTerm. Received frames go to the channel whose station
+  sent them (ax25_term.TermMux); a stranger calling in gets one DM, not one
+  per channel. One link per station: a second channel to the same station
+  is refused. A tab with new text shows "*"; typing goes to the tab on
+  screen; the terminal callsign is locked while any channel is connected.
+- Tests: test_terminal.py (26 checks).
+
+## v0.9.259 — Two radios' copies no longer share one Direwolf
+
+DX1PRD (28 Dec 2026): packet on the VHF copy heard "0 frames". The UHF
+copy (C:\SARA-FM-2) had its own Direwolf on the same ports, 8725 / 8726:
+one Direwolf got them, the other quit ("Couldn't bind socket"), and both
+copies sent their radio's audio to the one left -- VHF and UHF chopped
+together, nothing decoded. 0.9.258's radio-2 ports only applied to a copy
+whose settings say radio 2, and this one's did not.
+
+- Before Direwolf starts, SARA FM checks its two ports and takes the next
+  free pair (+10) if another copy has them, and says so in the log.
+- A Direwolf that quits within 20 s of starting (both copies starting with
+  Windows at the same moment) is started again on the next pair, up to 3
+  times.
+- Packet won't open on this copy's own SARA KISS port (BPQ32's SARA FM
+  port) -- it would take it from the SARA bridge; the log says why.
+- The station report shows Direwolf (running, ports, radio, APRS) and the
+  packet ports (open, programs, heard, sent).
+
+## v0.9.258 — Packet on the gateways, in place of UZ7HO
+
+DW1IRF (28 Dec 2026): "Let's work on our Gateway version with Packet so I
+don't have to run the UZ7HO apps on the gateways."
+
+- A gateway's packet ports are the ones its BPQ32 already has for UZ7HO:
+  8100 (1200) and 8200 (2400) on radio 1, 8500 and 8600 on radio 2 -- so the
+  only change in bpq32.cfg is taking PATH ...soundmodem.exe off each packet
+  port's ADDR line. They stay the role's ports until the operator saves
+  others (packet.json keeps them out until then). Volunteers keep 8101/8102.
+- BPQ32's CHANNEL=B (UZ7HO's channel B) talks KISS port 1: SARA FM now hands
+  each program its frames on the KISS port it uses (learnt from its first
+  frame or its TXDELAY etc.), and answers ACKMODE on that port too.
+- Packet and APRS hold off while a VARA FM session is on the radio: BPQ32's
+  VerityRF (the gateway watch) or SARA FM's own always-on one, linked or
+  keyed. The radio lock only keeps two transmitters from keying together; a
+  packet sent in a gap between two VARA turns would land on the far
+  station's answer. The log says "a VARA FM session is on this radio".
+- Radio 2's copy runs its own Direwolf on 8735/8736, beside radio 1's
+  8725/8726 (they would have fought over the same ports).
+- Tests: test_packet.py 53 checks (CHANNEL=B, gateway ports, VARA hold-off);
+  its free ports stay under 49151 -- above that Direwolf quietly takes 8001,
+  which made the over-the-air check fail now and then.
+
+## v0.9.257 — Packet: says why a frame wasn't sent; the port is SARA FM's alone
+
+From DW1IRF's first Winlink Express packet test (27 Dec): "1 frame(s) not
+sent -- the channel or the radio was busy" did not say which.
+
+- The log now names the reason: the modem not started (press Start),
+  VerityRF holding the radio, a SARA session on the air in the last 20 s,
+  or the channel busy for 10 s.
+- The packet ports are held exclusively on Windows (SO_EXCLUSIVEADDRUSE, as
+  the SARA KISS port since 0.9.143). With SO_REUSEADDR a second SARA FM or
+  UZ7HO could bind the same port without an error and a Winlink Express
+  connecting could land on either.
+
+## v0.9.256 — Packet: the phone page's Switch on works
+
+- 0.9.255's Packet tab buttons (Switch on / off, Save) were refused by the
+  phone page: packet_on, packet_off and packet_save were missing from the
+  list of allowed actions, so nothing happened (DW3IRF, 27 Dec). Added.
+- test_packet.py now checks every act('...') on the page against that list.
+
+## v0.9.255 — Packet 1200 and 2400 on KISS TCP ports
+
+Requested by DW1IRF (27 Dec 2026): since Direwolf already runs for APRS,
+SARA FM is also a packet modem, so radios with a built-in TNC (reached over
+Bluetooth or serial KISS) can work packet with a SARA FM station, and
+volunteers no longer need UZ7HO next to SARA FM.
+
+- New Packet window (Windows menu) and Packet tab (phone page): switch on,
+  two KISS TCP ports -- 1200 on 8101, 2400 on 8102 -- for Winlink Express
+  (Packet), BPQ32 / LinBPQ or any KISS program. This computer only unless
+  "allow other computers" is ticked (KISS has no password).
+- 1200 is Bell 202. 2400 is UZ7HO SoundModem's "AFSK AX.25 2400bd", taken
+  from its source: two tones 1805 Hz apart around UZ7HO's centre box
+  (PAREDN uses 1700 Hz: 797.5 / 2602.5 Hz). The centre is a setting.
+- Receive: APRS's Direwolf decodes both speeds from the same audio. With 2400
+  on it runs two channels (SARA FM sends the samples as stereo); channel 0
+  frames go to the 1200 port (and to APRS if it is on), channel 1 to the 2400
+  port. Direwolf now runs while APRS *or* packet needs it; packet alone needs
+  no APRS callsign, and APRS beacons only go out while APRS is on.
+- Transmit: SARA FM itself, with its own PTT, TX level (packet TX level,
+  default +6 dB) and the radio lock: never in a VARA or SARA session, never
+  over a busy channel (2400 tones count as busy too), with a short holdoff
+  (0.05-0.4 s) as AX.25 expects quick replies. Frames that arrive together
+  (an AX.25 window) go out in one key-up behind one lead of flags.
+- BPQ's KISS ACKMODE is answered once the frame is on the air; the program's
+  TXDELAY etc. are noted. Our own frames decoded back are not handed back.
+- Monitor of frames heard and sent (SABM, UA, I-frames with their text...).
+- Pi: LinBPQ gets ports 3 (Packet 1200) and 4 (Packet 2400) in the
+  generated bpq32.cfg; PACKET_ENABLE=0 in station.conf leaves them out.
+- Tests: test_packet.py (37 checks, the over-the-air loop through Direwolf
+  with a 1200 and a 2400 frame together); pi/tests/test-paredn.sh +5.
+
 ## v0.9.254 — APRS: "Send position now" sends the position in the boxes
 
 Field (DW1IRF, 25 Dec 2026): "Send position now" did nothing while Send

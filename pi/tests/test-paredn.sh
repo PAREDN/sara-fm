@@ -122,6 +122,15 @@ conf_set VARA_ENABLE 0 >/dev/null; conf_load
 cfg="$(gen_bpq32)"
 hasnt "VARA_ENABLE=0 leaves it out"              "$cfg" "DRIVER=VARA"
 conf_unset VARA_ENABLE; conf_unset SARA_DIR; conf_load
+cfg="$(gen_bpq32)"
+has "0.9.255: packet 1200 port for SARA FM's Packet tab" "$cfg" "TCPPORT=8101"
+has "...and 2400"                                "$cfg" "TCPPORT=8102"
+has "...as ports 3 and 4"                        "$cfg" "PORTNUM=4"
+hasnt "...without ACKMODE on the packet ports"   "$(printf '%s\n' "$cfg" | sed -n '/Packet 1200/,$p')" "ACKMODE"
+conf_set PACKET_ENABLE 0 >/dev/null; conf_load
+cfg="$(gen_bpq32)"
+hasnt "PACKET_ENABLE=0 leaves them out"          "$cfg" "TCPPORT=8101"
+conf_unset PACKET_ENABLE; conf_load
 
 # -------------------------------------------------------- generated linmail
 head2 "linmail.cfg -- the mailbox settings"

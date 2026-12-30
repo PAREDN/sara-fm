@@ -98,6 +98,75 @@ def parse(frame: bytes):
             "control": control, "info": info}
 
 
+# ── BPQ32 Chat Server colours (v0.9.260) ───────────────────────────
+# Field (DW1IRF): odd characters before the callsigns in the Chat Server.
+# BPQChat (HanksRT.c) puts ESC + a colour byte (colour number + 10) in front
+# of each message for a user with colour on; EasyTerm shows them as colours.
+# Colour 0's byte is 10 -- a line feed -- so it must be taken before line
+# endings are touched. The colour lasts to the end of the line.
+_LEVELS = (0, 64, 128, 192, 255)
+# BPQChat's table (ChatMultiConsole.c): index 1..100 = R (5) x G (5) x B (4)
+_B = (0, 128, 192, 255)
+BPQ_COLOURS = [(0, 0, 0)] + [(r, g, b) for r in _LEVELS for g in _LEVELS for b in _B]
+BPQ_COLOURS[24] = (0, 0, 255)          # as in BPQChat's own table
+ESC = "\x1b"
+
+
+def readable(rgb, dark_background=True):
+    """BPQChat picks its colours for a white window; on a dark terminal the
+    dark ones are lifted until they can be read."""
+    r, g, b = rgb
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    if dark_background and lum < 110:
+        k = (110 - lum) / 255.0 + 0.35
+        r, g, b = (int(c + (255 - c) * k) for c in (r, g, b))
+    return "#%02x%02x%02x" % (r, g, b)
+
+
+class ChatColours:
+    """Raw text from the node -> [(text, colour or None)], colour codes
+    taken out, line endings made \n. Keeps state between frames: an ESC at
+    the end of one frame has its colour byte in the next."""
+
+    def __init__(self):
+        self.pending = False
+        self.colour = None
+
+    def feed(self, raw: str):
+        out, buf = [], []
+
+        def flush():
+            if buf:
+                out.append(("".join(buf), self.colour))
+                buf.clear()
+        i = 0
+        while i < len(raw):
+            ch = raw[i]
+            if self.pending:
+                self.pending = False
+                flush()
+                n = ord(ch) - 10
+                self.colour = readable(BPQ_COLOURS[n]) if 0 < n < len(BPQ_COLOURS) else None
+            elif ch == ESC:
+                self.pending = True
+            elif ch in "\r\n":
+                if ch == "\n" and i > 0 and raw[i - 1] == "\r":
+                    pass
+                else:
+                    buf.append("\n")
+                flush()
+                self.colour = None
+            else:
+                buf.append(ch)
+            i += 1
+        flush()
+        return out
+
+
+def strip_colours(raw: str) -> str:
+    return "".join(t for t, _ in ChatColours().feed(raw))
+
+
 # ── the session ────────────────────────────────────────────────────
 DISCONNECTED, CONNECTING, CONNECTED, DISCONNECTING = "disconnected", "connecting", "connected", "disconnecting"
 
@@ -113,10 +182,13 @@ class Session:
     K = 4              # frames outstanding
     PACLEN = 200
 
-    def __init__(self, my_call: str, send, on_text=None, on_status=None, clock=time.monotonic):
+    def __init__(self, my_call: str, send, on_text=None, on_status=None, clock=time.monotonic,
+                 on_segments=None):
         self.my_call = norm(my_call)
         self.send = send
         self.on_text = on_text or (lambda s: None)
+        self.on_segments = on_segments        # v0.9.260: [(text, colour)] for a coloured window
+        self.colours = ChatColours()
         self.on_status = on_status or (lambda s: None)
         self.clock = clock
         self.state = DISCONNECTED
@@ -184,6 +256,19 @@ class Session:
                          (f" via {', '.join(self.digis)}" if self.digis else "") + " ...")
         self._out(SABM | PF, True)
         self._start_t1()
+
+    def accept(self, frame: bytes, msg: str = ""):
+        """v0.9.261: answer an incoming SABM (the Mailbox) -- the link is up."""
+        p = parse(frame)
+        if not p:
+            return
+        self.peer = p["src"]
+        self.digis = list(reversed(p["digis"]))
+        self._reset()
+        self.retries = 0
+        self._out(UA | (PF if p["control"] & PF else 0), False)
+        self._set_status(CONNECTED, msg or f"*** {self.peer} connected")
+        self.t3 = self._now() + self.T3
 
     def disconnect(self):
         if self.state in (CONNECTED, CONNECTING):
@@ -329,8 +414,10 @@ class Session:
                 self.vr = (self.vr + 1) % 8
                 self.rej_sent = False
                 if p["info"]:
-                    self.on_text(p["info"].decode("utf-8", "replace").replace("\r\n", "\n")
-                                 .replace("\r", "\n"))
+                    segs = self.colours.feed(p["info"].decode("utf-8", "replace"))
+                    self.on_text("".join(t for t, _ in segs))
+                    if self.on_segments:
+                        self.on_segments(segs)
                 if pf:
                     self._out((self.vr << 5) | PF | RR, False)
                     self.t2 = None
@@ -404,3 +491,107 @@ class Session:
             self.retries = 0
             self._out((self.vr << 5) | PF | RR, True)
             self._start_t1()
+
+
+# ── several connections at once (v0.9.260) ─────────────────────────
+# Field (DW1IRF): "can we add multiple channels ... connected to the Chat
+# Server and on another channel connected to another user directly, similar
+# to the EasyTerm app of UZ7HO?" One terminal callsign, one AX.25 link per
+# far station; a received frame goes to the channel whose peer sent it.
+class TermMux:
+    def __init__(self):
+        self.sessions = []
+        self.mailbox = None          # v0.9.261: term_mailbox.MailboxServer, answers its own callsign
+        # v0.9.262: a call to the terminal's own callsign -- the window puts it
+        # on a free channel (as EasyTerm does); None = refuse, as before
+        self.on_incoming = None
+        self.term_call = ""
+
+    def add(self, session, old=None):
+        if old is not None and old in self.sessions:
+            self.sessions.remove(old)
+        if session not in self.sessions:
+            self.sessions.append(session)
+
+    def remove(self, session):
+        if session in self.sessions:
+            self.sessions.remove(session)
+
+    @property
+    def my_call(self) -> str:
+        return self.sessions[0].my_call if self.sessions else ""
+
+    def is_mine(self, call: str) -> bool:
+        mb = self.mailbox
+        return any(s.my_call == call for s in self.sessions) or bool(mb and mb.call and mb.call == call)
+
+    @property
+    def state(self):
+        live = [s.state for s in self.sessions if s.state != DISCONNECTED]
+        return live[0] if live else DISCONNECTED
+
+    def wants(self, frame: bytes) -> bool:
+        if any(s.wants(frame) for s in self.sessions):
+            return True
+        p = parse(frame)
+        if not p or Session._in_transit(frame):
+            return False
+        mb = self.mailbox
+        if mb and mb.call and p["dest"] == mb.call:
+            return True
+        return bool(self.on_incoming and self.term_call and p["dest"] == self.term_call)
+
+    def receive(self, frame: bytes):
+        p = parse(frame)
+        if not p:
+            return
+        mb = self.mailbox
+        if mb and mb.call and p["dest"] == mb.call:
+            live = [s for s in self.sessions if s.my_call == mb.call and s.peer == p["src"]
+                    and s.state != DISCONNECTED]
+            if live:
+                live[0].receive(frame)
+            else:
+                mb.incoming(frame, self)
+            return
+        mine = [s for s in self.sessions if s.wants(frame)]
+        live = [s for s in mine if s.peer == p["src"] and s.state != DISCONNECTED]
+        base = p["control"] & ~PF & 0xFF
+        if not live and base == SABM and p["command"] and self.on_incoming is not None:
+            try:
+                if self.on_incoming(frame):
+                    return
+            except Exception:
+                pass
+        if not mine:
+            if self.term_call and p["dest"] == self.term_call and p["command"] and \
+                    (base == SABM or p["control"] & PF):
+                # no channel free (or none yet): refuse, as a busy TNC would
+                send = None
+                for s in self.sessions:
+                    send = s.send
+                    break
+                if send is None and self.mailbox is not None:
+                    send = self.mailbox.send
+                if send is not None:
+                    send([build(p["src"], self.term_call, DM | (p["control"] & PF), False,
+                                None, list(reversed(p["digis"])))])
+            return
+        peer = [s for s in mine if s.peer == p["src"]]
+        (live or peer or mine)[0].receive(frame)     # one answer only, never one per channel
+
+    def peers_in_use(self, except_session=None):
+        return {s.peer for s in self.sessions if s is not except_session and s.state != DISCONNECTED}
+
+
+def register(app, session, old=None):
+    """Put a terminal session where the app's receive path finds it."""
+    mux = getattr(app, "term", None)
+    if not isinstance(mux, TermMux):
+        mux = TermMux()
+        try:
+            app.term = mux
+        except Exception:
+            pass
+    mux.add(session, old)
+    return mux

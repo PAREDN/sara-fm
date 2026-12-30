@@ -147,6 +147,7 @@ PORT
 $( [ "$profile" = "portable" ] && printf ' DIGIFLAG=1\n DIGIPORT=1\n' )
 ENDPORT
 $(gen_vara_port)
+$(gen_packet_ports)
 
 ; --- Telnet / web: node pages and BPQ WebMail ---
 PORT
@@ -178,6 +179,55 @@ CFG
     case "$profile" in
         portable|gateway) printf 'APPLICATION 2,CHAT,,%s\n' "$chat" ;;
     esac
+}
+
+# 0.9.255: SARA FM's packet ports -- 1200 (Bell 202) and 2400 (UZ7HO
+# "AFSK AX.25 2400bd") on KISS TCP, switched on in SARA FM's Packet tab.
+# PACKET_ENABLE=0 in station.conf leaves them out. No ACKMODE needed, but
+# SARA FM answers it too. Ports 3 and 4: ATT 3 then C CALL for 1200.
+gen_packet_ports() {
+    [ "$(conf_get PACKET_ENABLE 1)" = "1" ] || return 0
+    cat <<PKT
+
+; --- Packet 1200 and 2400: SARA FM's Packet tab (in place of UZ7HO) ---
+PORT
+ PORTNUM=3
+ ID=Packet 1200 (SARA FM)
+ TYPE=ASYNC
+ PROTOCOL=KISS
+ IPADDR=127.0.0.1
+ TCPPORT=$(conf_get PACKET_1200_PORT 8101)
+ CHANNEL=A
+ QUALITY=0
+ MAXFRAME=4
+ FULLDUP=0
+ FRACK=7000
+ RESPTIME=1500
+ RETRIES=10
+ PACLEN=128
+ SLOTTIME=100
+ PERSIST=63
+ENDPORT
+
+PORT
+ PORTNUM=4
+ ID=Packet 2400 (SARA FM)
+ TYPE=ASYNC
+ PROTOCOL=KISS
+ IPADDR=127.0.0.1
+ TCPPORT=$(conf_get PACKET_2400_PORT 8102)
+ CHANNEL=A
+ QUALITY=0
+ MAXFRAME=4
+ FULLDUP=0
+ FRACK=5000
+ RESPTIME=1000
+ RETRIES=10
+ PACLEN=236
+ SLOTTIME=100
+ PERSIST=63
+ENDPORT
+PKT
 }
 
 # 0.9.225: LinBPQ's VARA FM port -- SARA FM's VARA port, where Auto runs

@@ -8147,7 +8147,7 @@ def test_runs_by_itself():
         labels = [app._menubar.entrycget(i, "label") for i in range(app._menubar.index("end") + 1)
                   if app._menubar.type(i) in ("command", "cascade")]
         check("menu bar laid out like VARA FM: Settings View Ping Log Chat Terminal APRS Help (v0.9.248: APRS)",
-              labels == ["Settings", "View", "Ping", "Log", "Chat", "Terminal", "APRS", "Help"], labels)
+              labels == ["Settings", "View", "Ping", "Log", "Chat", "Terminal", "APRS", "Packet", "Help"], labels)
         app.call_var.set("")
         app._auto_start()
         check("first run, no callsign: opens SARA Setup instead of an error box",
@@ -8378,7 +8378,8 @@ def test_sara_terminal():
         w.mycall_var.set("DW1IRF")
         w.target_var.set("DX1PRD-12")
         w.connect()
-        check("terminal refuses the station's own callsign (BPQ32 may use it)", app.__dict__.get("term") is None)
+        check("terminal refuses the station's own callsign (BPQ32 may use it)",
+              not getattr(app.__dict__.get("term"), "sessions", []))
         w.mycall_var.set("DW1IRF-7")
         w.connect()
         frames = bpq_bridge.unpack_batch(queued[-1][0]) if queued else []
@@ -9851,7 +9852,7 @@ def test_terminal_without_a_window():
               term.connect("DX1PRD-12", mycall="DW1IRF-7") is None)
         check("terminal: a SABM went out", len(sent) == 1)
         check("terminal: the app's receive path can find the session",
-              app.term is term.session)
+              term.session in getattr(app.term, "sessions", []))
         check("terminal: connecting twice is refused while connected",
               term.connect("DX1PRD-12") is not None)
 
@@ -9918,7 +9919,7 @@ def test_terminal_without_a_window():
     web = open("web_ui.py", encoding="utf-8").read()
     check("terminal: the phone page has a Terminal tab", 'data-tab="term"' in web)
     check("terminal: the tab is in the switcher, or the button would do nothing",
-          "'radio','chat','term','aprs','log','setup'" in web)
+          "'radio','chat','term','aprs','packet','log','setup'" in web)
     check("terminal: connect, disconnect and send are allowed actions",
           all(a in web for a in ('"term_connect"', '"term_disconnect"', '"term_send"')))
     check("terminal: its state is sent to the page", '"term": self._term_snapshot()' in web)
@@ -10821,6 +10822,28 @@ if __name__ == "__main__":
               r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
     except Exception as ex:
         check("No sound from the radio; levels back on every start (test_silent_radio.py)", False, str(ex))
+    try:                                                   # v0.9.260
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_terminal.py")],
+                           capture_output=True, text=True, timeout=120,
+                           cwd=os.path.dirname(os.path.abspath(__file__)))
+        tail = (r.stdout or "").strip().splitlines()
+        check("SARA Terminal: Chat Server colours, channels (test_terminal.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("SARA Terminal: Chat Server colours, channels (test_terminal.py)", False, str(ex))
+    try:                                                   # v0.9.255
+        import subprocess
+        r = subprocess.run([sys.executable,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_packet.py")],
+                           capture_output=True, text=True, timeout=180,
+                           cwd=os.path.dirname(os.path.abspath(__file__)))
+        tail = (r.stdout or "").strip().splitlines()
+        check("Packet 1200 / 2400: KISS ports, batching, 2400 decode (test_packet.py)",
+              r.returncode == 0, tail[-1] if tail else (r.stderr or "")[-200:])
+    except Exception as ex:
+        check("Packet 1200 / 2400: KISS ports, batching, 2400 decode (test_packet.py)", False, str(ex))
     try:                                                   # v0.9.248
         import subprocess
         r = subprocess.run([sys.executable,

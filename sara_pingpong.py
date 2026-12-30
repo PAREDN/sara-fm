@@ -116,6 +116,10 @@ import chat
 import chat_window
 import aprs_engine       # v0.9.248: APRS (Direwolf receives, SARA FM sends)
 import aprs_window
+import packet_kiss        # v0.9.255: packet 1200 / 2400 on KISS TCP ports
+import term_monitor       # v0.9.261: the terminal's Monitor and MHeard
+import term_mailbox       # v0.9.261: the terminal's own Mailbox
+import packet_window
 import ax25_term          # v0.9.90: SARA Terminal
 import term_core          # v0.9.192: the same terminal, without a window
 import term_window
@@ -494,6 +498,14 @@ class App(tk.Tk):
                                             lambda: self.call_var.get(), self._aprs_transmit)
         self.aprs_win = None
         self.after(2000, lambda: App._aprs_sound_tick(self))      # v0.9.252
+        # v0.9.255: packet 1200 / 2400 -- KISS TCP ports, received by APRS's Direwolf
+        self.packet = packet_kiss.PacketPorts(app_dir(), lambda m: self.after(0, lambda: self._log(m)),
+                                              self._packet_transmit, decoder=self.aprs)
+        self.packet_win = None
+        self.monitor = term_monitor.Monitor()                    # v0.9.261
+        App._mailbox_setup(self)
+        if self.packet.enabled():
+            self.after(1500, lambda: App._packet_open_ports(self))
         # v0.9.39: chat drives Auto speed like Winlink traffic does
         self.chat.report_fn = self._chat_report
         self.chat.on_report = self._chat_on_report
@@ -511,6 +523,7 @@ class App(tk.Tk):
         self._update_mode_controls()
         self._refresh_devices()
         self._load_settings()
+        App._packet_role(self)         # v0.9.258: a gateway's packet ports, radio 2's Direwolf ports
         self._load_speed_memory()      # v0.9.19
         self.after(100, self._poll_engine)
 
@@ -1078,6 +1091,7 @@ class App(tk.Tk):
         self._chat_menu_index = mb.index("end")
         mb.add_command(label="Terminal", command=self.open_terminal)
         mb.add_command(label="APRS", command=self.open_aprs)               # v0.9.248
+        mb.add_command(label="Packet", command=self.open_packet)           # v0.9.255
         hp = tk.Menu(mb, tearoff=0)
         hp.add_command(label="Quick Start (gateway)", command=lambda: self._open_doc("QUICKSTART_GATEWAY.txt"))
         hp.add_command(label="README", command=lambda: self._open_doc("README.md"))
@@ -5126,6 +5140,10 @@ class App(tk.Tk):
             self.tx_meter.add(ax25_bytes)
             src = "DIGI" if n_relay == len(ax_frames) and n_relay else \
                 ("TERM" if self._term_frames(ax_frames) else "BPQ32")
+            try:
+                self.monitor.add("TX", ax_frames, None, mod_name)       # v0.9.261
+            except Exception:
+                pass
             self._log(f"TX ({src}->air)  {len(payload)} bytes{frames_note}  [{mod_name}]{relay_note}"
                       f"  {{{link_adapt.batch_trace(ax_frames)}}}")
             log_csv_row(my_call=self.call_var.get().strip().upper(), event="BPQ_TX",
@@ -7575,6 +7593,10 @@ class App(tk.Tk):
             self._handle_bridge_pingpong(frame)
             return
         ax_frames = bpq_bridge.unpack_batch(frame.payload)
+        try:                                                 # v0.9.261: the terminal's Monitor
+            self.monitor.add("RX", ax_frames, getattr(frame, "snr_db", None), mod_name)
+        except Exception:
+            pass
         if link_adapt.session_frames(ax_frames):
             self._last_session_activity = time.time()      # v0.9.48: not for UI beacons
         try:
@@ -7806,6 +7828,31 @@ class App(tk.Tk):
         w.deiconify()
         w.lift()
 
+    # ── the terminal's Mailbox (v0.9.261) ─────────────────────────────
+    def _mailbox_setup(self):
+        """The Mailbox answers its callsign whenever SARA FM runs -- the
+        terminal window needn't be open, as EasyTerm's MBX needn't be."""
+        st = term_core.load_settings(app_dir())
+        store = term_mailbox.Mailbox(app_dir())
+        call = st.get("mbx_call", "") if st.get("mbx_on") else ""
+        self.mailbox_srv = term_mailbox.MailboxServer(
+            store, call, self._term_send,
+            log=lambda m: self.after(0, lambda: self._log(m)),
+            on_change=lambda: self.after(0, lambda: App._mailbox_changed(self)))
+        if not isinstance(getattr(self, "term", None), ax25_term.TermMux):
+            self.term = ax25_term.TermMux()
+        self.term.mailbox = self.mailbox_srv
+        if call:
+            self.after(800, lambda: self._log(f"Mailbox: answering {self.mailbox_srv.call}."))
+
+    def _mailbox_changed(self):
+        w = getattr(self, "_term_win", None)
+        if w is not None:
+            try:
+                w.mailbox_changed()
+            except Exception:
+                pass
+
     def _term_send(self, frames):
         """Frames from the terminal's own AX.25 connection: out through the
         same burst transmitter, Auto speed and link reports as BPQ32's."""
@@ -7845,15 +7892,17 @@ class App(tk.Tk):
         if term is None:
             return False
         p = ax25_term.parse(f)
-        return bool(p) and p["src"] == term.my_call
+        mine = term.is_mine if hasattr(term, "is_mine") else (lambda c: c == term.my_call)
+        return bool(p) and mine(p["src"])
 
     def _term_frames(self, frames) -> bool:
         term = getattr(self, "term", None)
         if term is None or not frames:
             return False
+        mine = term.is_mine if hasattr(term, "is_mine") else (lambda c: c == term.my_call)
         for f in frames:
             p = ax25_term.parse(f)
-            if not p or p["src"] != term.my_call:
+            if not p or not mine(p["src"]):
                 return False
         return True
 
@@ -7864,6 +7913,12 @@ class App(tk.Tk):
         self.chat_win.lift()
         self.chat_win.show_conversation(self.chat_win.current)
         self._update_chat_button()
+
+    def open_packet(self):                                      # v0.9.255
+        if self.packet_win is None or not self.packet_win.winfo_exists():
+            self.packet_win = packet_window.PacketWindow(self)
+        self.packet_win.deiconify()
+        self.packet_win.lift()
 
     def open_aprs(self):                                        # v0.9.248
         if self.aprs_win is None or not self.aprs_win.winfo_exists():
@@ -7945,12 +8000,22 @@ class App(tk.Tk):
         """Each start of the modem: hand the radio audio to APRS, and start
         Direwolf if APRS is switched on and not running yet."""
         a = getattr(self, "aprs", None)
-        if a is None or self.engine is None:
+        if a is None:
             return
-        if not a.cfg.get("enabled"):
+        if self.engine is None:
+            if not a.needed() and a.running():
+                a.stop()
+            return
+        # v0.9.255: Direwolf runs while APRS or packet needs it, with the
+        # 2400 channel when packet 2400 is on
+        if not a.needed():
             self.engine.on_rx_audio = None
+            if a.running():
+                a.stop()
             return
         self.engine.on_rx_audio = a.feed
+        if a.needs_restart():
+            a.stop()
         if not a.running():
             a.stop()
             err = a.start()
@@ -7999,10 +8064,85 @@ class App(tk.Tk):
                 self._log("APRS switched on -- it starts with the modem (press Start).")
             App._aprs_attach(self)
         else:
-            if self.engine is not None:
-                self.engine.on_rx_audio = None
-            a.stop()
+            pk = getattr(self, "packet", None)
+            if pk is not None and pk.enabled():
+                App._aprs_attach(self)          # Direwolf stays, for packet
+            else:
+                if self.engine is not None:
+                    self.engine.on_rx_audio = None
+                a.stop()
             self._log("APRS switched off.")
+
+    # ── packet 1200 / 2400 (v0.9.255) ─────────────────────────────────
+    def _packet_open_ports(self):
+        # v0.9.259 (DX1PRD): a packet port on this copy's own SARA KISS port
+        # (BPQ32's SARA FM port) would take it from the SARA bridge
+        try:
+            own = int(self.kiss_port_var.get().strip())
+        except (AttributeError, ValueError):
+            own = None
+        c = self.packet.cfg
+        used = [c["port_1200"]] + ([c["port_2400"]] if c.get("use_2400") else [])
+        if own is not None and own in used:
+            self._log(f"Packet: port {own} is this copy's SARA FM KISS port (BPQ32's SARA port) -- give packet "
+                      f"other ports in the Packet window. Packet not opened.")
+            return
+        err = self.packet.start()
+        if err:
+            self._log(f"Packet: {err}")
+
+    def _packet_enable(self, on: bool):
+        pk = self.packet
+        pk.set(enabled=bool(on))
+        if on:
+            App._packet_open_ports(self)
+            if self.engine is None:
+                self._log("Packet switched on -- receive starts with the modem (press Start).")
+            App._aprs_attach(self)
+        else:
+            pk.stop()
+            App._aprs_attach(self)
+            self._log("Packet switched off.")
+
+    def _packet_save(self, **kw) -> str:
+        err = self.packet.set(**kw)
+        if err:
+            self._log(f"Packet settings not saved: {err}")
+            return err
+        self._log("Packet settings saved.")
+        App._aprs_attach(self)                  # 2400 on/off or a new centre: Direwolf again
+        return ""
+
+    def _packet_transmit(self, make_audio) -> bool:
+        """Like APRS: never inside a VARA session or a SARA session, never over
+        a busy channel -- but a short holdoff, as packet expects quick replies."""
+        e = self.engine
+        pk = self.packet
+        pk.why_not = ""
+        # v0.9.257 (DW1IRF): say which -- "busy" alone left the operator guessing
+        if e is None:
+            pk.why_not = "SARA FM's modem is not started (press Start)"
+            return False
+        if getattr(self, "vara", None) is not None:
+            pk.why_not = "VerityRF has the radio (VARA FM is running); packet waits until it lets go"
+            return False
+        if App._vara_linked(self):
+            pk.why_not = "a VARA FM session is on this radio; packet waits for it to end"
+            return False
+        a = self.aprs
+        session = lambda: time.time() - getattr(self, "_last_session_activity", -1e9) < 20.0
+        seen = {"session": False, "busy": False}
+
+        def busy():
+            s_, b_ = session(), a.channel_busy() or e.is_channel_busy()
+            seen["session"] |= s_
+            seen["busy"] |= b_
+            return s_ or a.channel_busy() or App._vara_linked(self)
+        ok = bool(e.transmit_audio(make_audio, busy=busy, holdoff=(0.05, 0.4), max_wait_s=10.0))
+        if not ok:
+            pk.why_not = ("a SARA session was on the air in the last 20 s" if seen["session"] else
+                          "the channel stayed busy for 10 s (another station, or the squelch open on noise)")
+        return ok
 
     def _aprs_transmit(self, make_audio) -> bool:
         """APRS packets wait for the modem's own traffic: never inside a VARA
@@ -8014,7 +8154,48 @@ class App(tk.Tk):
         # v0.9.250: only a real session holds APRS back (connected-mode frames,
         # sent or heard, in the last 20 s) -- not another station's SARA beacon
         session = lambda: time.time() - getattr(self, "_last_session_activity", -1e9) < 20.0
-        return bool(e.transmit_audio(make_audio, busy=lambda: session() or a.channel_busy()))
+        return bool(e.transmit_audio(make_audio, busy=lambda: session() or a.channel_busy()
+                                     or App._vara_linked(self)))
+
+    # ── v0.9.258: packet and APRS on a gateway ─────────────────────────
+    def _vara_linked(self) -> bool:
+        """A VARA FM session is on this radio: BPQ32's VerityRF (gateway) or
+        SARA FM's own always-on one is linked or transmitting. The radio lock
+        only stops two transmitters keying at once; a packet sent in the gap
+        between two VARA turns would still land on the far station's answer."""
+        try:
+            w = getattr(self, "_gw_watch", None)
+            if w is not None and gateway_role.GatewayWatch.busy(w.live.fresh()):
+                return True
+            k = getattr(self, "_own_vrf", None)
+            e = getattr(k, "engine", None) if k is not None else None
+            live = getattr(e, "live", None) if e is not None else None
+            if live is not None and gateway_role.GatewayWatch.busy(live.fresh()):
+                return True
+            if e is not None and getattr(e, "peer", None):
+                return True
+        except Exception:
+            pass
+        return False
+
+    GATEWAY_PACKET_PORTS = {1: (8100, 8200), 2: (8500, 8600)}    # PAREDN's UZ7HO ports, VHF / UHF
+    DIREWOLF_PORTS = {1: (8725, 8726), 2: (8735, 8736)}
+
+    def _packet_role(self):
+        """A gateway gets the packet ports its BPQ32 already has for UZ7HO, so
+        only the PATH to soundmodem.exe comes out of bpq32.cfg. Radio 2's copy
+        runs its own Direwolf on its own ports beside radio 1's."""
+        n = getattr(self, "radio_number", 1) if getattr(self, "radio_number", 1) in (1, 2) else 1
+        a, pk = getattr(self, "aprs", None), getattr(self, "packet", None)
+        if a is not None and n == 2 and (int(a.cfg.get("udp_port", 0)), int(a.cfg.get("kiss_port", 0))) \
+                == self.DIREWOLF_PORTS[1]:
+            a.cfg["udp_port"], a.cfg["kiss_port"] = self.DIREWOLF_PORTS[2]
+        if pk is not None and getattr(self, "station_role", None) == gateway_role.ROLE_GATEWAY:
+            if pk.use_ports(*self.GATEWAY_PACKET_PORTS[n]):
+                self.after(600, lambda: self._log(
+                    f"Packet (gateway, radio {n}): KISS ports {pk.cfg['port_1200']} (1200) and "
+                    f"{pk.cfg['port_2400']} (2400) -- BPQ32's UZ7HO ports. Switch packet on in the Packet "
+                    f"window and take soundmodem.exe out of bpq32.cfg (its PATH)."))
 
     def _chat_transmit(self, payload: bytes, peer, attempt: int, on_sent) -> bool:
         if self._chat_remote_on:
@@ -8393,6 +8574,10 @@ class App(tk.Tk):
         t = getattr(self, "_web_term", None)
         if t is not None:
             t.tick()
+        mb = getattr(self, "mailbox_srv", None)                 # v0.9.261
+        if mb is not None:
+            mb.mailbox.owner = self.call_var.get().strip().upper()
+            mb.tick()
         self.after(100, self._poll_engine)
 
     # ── Save Logs (v0.8.8) ──────────────────────────────────────────
@@ -8463,6 +8648,21 @@ class App(tk.Tk):
             f"KISS port:    {v('kiss_port_var')}   network access: {v('remote_kiss_var')}",
             f"Audio running: {e is not None}   Bridge running: {self.bridge is not None}",
         ]
+        try:                                                    # v0.9.259: APRS / packet's Direwolf
+            a, pk = getattr(self, "aprs", None), getattr(self, "packet", None)
+            if a is not None:
+                lines.append(f"Direwolf:     {'running' if a.running() else 'not running'} ({a.status}), "
+                             f"ports {a.cfg.get('udp_port')}/{a.cfg.get('kiss_port')}, "
+                             f"radio {getattr(self, 'radio_number', 1)}, APRS {'on' if a.cfg.get('enabled') else 'off'}")
+            if pk is not None:
+                sn = pk.snapshot()
+                lines.append("Packet:       " + ("off" if not sn["cfg"]["enabled"] else ", ".join(
+                    f"{b} " + (f"port {x['port']} {'open' if x['open'] else 'closed'}"
+                               f"{' -- ' + x['err'] if x['err'] else ''}, {x['clients']} program(s), "
+                               f"{x['rx']} heard, {x['tx']} sent")
+                    for b, x in sn["ports"].items() if b == "1200" or sn["cfg"]["use_2400"])))
+        except Exception:
+            pass
         if e is not None:
             try:
                 db = tuning.dbfs
@@ -8866,6 +9066,10 @@ class App(tk.Tk):
     def destroy(self):
         try:
             self.chat.save()
+        except Exception:
+            pass
+        try:                                                    # v0.9.255
+            self.packet.stop()
         except Exception:
             pass
         try:                                                    # v0.9.248

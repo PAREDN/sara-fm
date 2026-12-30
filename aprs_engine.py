@@ -273,22 +273,49 @@ def find_direwolf(app_dir: str) -> str:
     return shutil.which("direwolf") or ""
 
 
-def direwolf_conf(udp_port: int, kiss_port: int, sample_rate: int = 48000) -> str:
+def _port_free(port: int, kind) -> bool:
+    s = socket.socket(socket.AF_INET, kind)
+    try:
+        s.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def free_direwolf_ports(udp: int, kiss: int, tries: int = 10, step: int = 10):
+    """(udp, kiss): the given pair if both are free, else the next pair up
+    (+10 each time) that is. Direwolf takes ports up to 49151 only."""
+    for i in range(tries):
+        u, k = udp + i * step, kiss + i * step
+        if k > 49151:
+            break
+        if _port_free(u, socket.SOCK_DGRAM) and _port_free(k, socket.SOCK_STREAM):
+            return u, k
+    return udp, kiss
+
+
+def direwolf_conf(udp_port: int, kiss_port: int, sample_rate: int = 48000,
+                  centre_2400: float | None = None) -> str:
     # Receive only. Output "null": Direwolf insists on naming an output
     # device, but never sends -- SARA FM transmits. On Windows an unknown
     # name falls back to the default output, opened and never used.
-    return "\n".join([
-        "# Written by SARA FM -- changes here are replaced at the next start.",
-        f"ADEVICE udp:{udp_port} null",
-        f"ARATE {sample_rate}",
-        "ACHANNELS 1",
-        "CHANNEL 0",
-        "MYCALL NOCALL",
-        "MODEM 1200",
-        "AGWPORT 0",
-        f"KISSPORT {kiss_port}",
-        "",
-    ])
+    # v0.9.255: with packet 2400 on, a second channel decodes UZ7HO's
+    # "AFSK AX.25 2400bd" from the same audio (SARA FM sends it as stereo,
+    # the same samples on both sides); its frames come back on KISS port 1.
+    lines = ["# Written by SARA FM -- changes here are replaced at the next start.",
+             f"ADEVICE udp:{udp_port} null",
+             f"ARATE {sample_rate}",
+             f"ACHANNELS {2 if centre_2400 else 1}",
+             "CHANNEL 0",
+             "MYCALL NOCALL",
+             "MODEM 1200"]
+    if centre_2400:
+        lo, hi = afsk.tones_for(2400, float(centre_2400))
+        lines += ["CHANNEL 1", "MYCALL NOCALL", f"MODEM 2400 {int(round(lo))}:{int(round(hi))}"]
+    lines += ["AGWPORT 0", f"KISSPORT {kiss_port}", ""]
+    return "\n".join(lines)
 
 
 class AprsStation:
@@ -314,6 +341,10 @@ class AprsStation:
         self.status = "off"
         self.unread = 0
         self.events = {"digi": 0, "ack": 0, "msg": 0}   # v0.9.252: counted for the sounds
+        # v0.9.255: packet radio (packet_kiss.PacketPorts) shares this Direwolf:
+        # it gets every frame decoded, and asks for the 2400 channel
+        self.packet = None
+        self._dw_centre = None
         self.next_beacon = 0.0
         self.load()
 
@@ -400,7 +431,7 @@ class AprsStation:
         """Start Direwolf and the listeners. Returns '' or why not."""
         if self._proc is not None:
             return ""
-        if not self.mycall():
+        if self.cfg.get("enabled") and not self.mycall():
             self.status = "no callsign"
             return "APRS needs a callsign (Setup, or the APRS callsign)."
         exe = find_direwolf(self.app_dir)
@@ -411,9 +442,21 @@ class AprsStation:
             return f"APRS: Direwolf not found -- {hint}."
         work = os.path.join(self.folder, "aprs")
         os.makedirs(work, exist_ok=True)
+        # v0.9.259 (DX1PRD): two copies of SARA FM on one PC (VHF and UHF) both
+        # gave their Direwolf 8725 / 8726. The second Direwolf could not bind and
+        # quit, and both copies sent their radio's audio to the first one -- two
+        # radios chopped together, nothing decoded. Take the first free pair.
+        u0, k0 = int(self.cfg["udp_port"]), int(self.cfg["kiss_port"])
+        u, k = free_direwolf_ports(u0, k0)
+        if (u, k) != (u0, k0):
+            self._log(f"Direwolf: ports {u0}/{k0} are taken on this PC (another copy of SARA FM's Direwolf?) "
+                      f"-- this copy uses {u}/{k}.")
+            self.cfg["udp_port"], self.cfg["kiss_port"] = u, k
         conf = os.path.join(work, "direwolf.conf")
         with open(conf, "w") as fh:
-            fh.write(direwolf_conf(int(self.cfg["udp_port"]), int(self.cfg["kiss_port"])))
+            self._dw_centre = self.wanted_centre()
+            fh.write(direwolf_conf(int(self.cfg["udp_port"]), int(self.cfg["kiss_port"]),
+                                   centre_2400=self._dw_centre))
         logf = open(os.path.join(work, "direwolf.log"), "w")
         flags = 0x08000000 if sys.platform == "win32" else 0      # CREATE_NO_WINDOW
         try:
@@ -430,11 +473,32 @@ class AprsStation:
             th.start()
             self._threads.append(th)
         self.status = "starting"
+        self._dw_started = self._now()
         if self.cfg.get("beacon"):
             self.next_beacon = self._now() + 30
-        self._log(f"APRS: on as {self.mycall()} -- Direwolf decoding the radio audio, "
-                  f"SARA FM sending (path {self.cfg['path'] or 'none'}).")
+        if self.cfg.get("enabled"):
+            self._log(f"APRS: on as {self.mycall()} -- Direwolf decoding the radio audio, "
+                      f"SARA FM sending (path {self.cfg['path'] or 'none'}).")
+        else:
+            self._log("Direwolf decoding the radio audio for packet"
+                      + (" 1200 and 2400." if self._dw_centre else " 1200."))
         return ""
+
+    # v0.9.255: Direwolf runs while APRS or packet needs it
+    def wanted_centre(self):
+        p = self.packet
+        try:
+            return p.centre_2400() if p is not None else None
+        except Exception:
+            return None
+
+    def needed(self) -> bool:
+        p = self.packet
+        return bool(self.cfg.get("enabled")) or bool(p is not None and p.enabled())
+
+    def needs_restart(self) -> bool:
+        """Running, but with the wrong channels (2400 switched on/off or moved)."""
+        return self.running() and self.wanted_centre() != self._dw_centre
 
     def stop(self):
         self._stop.set()
@@ -458,6 +522,17 @@ class AprsStation:
         self._threads = []
         self.status = "off"
 
+    def _start_again(self):
+        time.sleep(0.5 + random.random())
+        self.stop()
+        self.cfg["udp_port"] = int(self.cfg["udp_port"]) + 10
+        self.cfg["kiss_port"] = int(self.cfg["kiss_port"]) + 10
+        self._log(f"Direwolf quit as it started -- trying again on ports "
+                  f"{self.cfg['udp_port']}/{self.cfg['kiss_port']}.")
+        err = self.start()
+        if err:
+            self._log(err)
+
     def running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
@@ -477,9 +552,14 @@ class AprsStation:
             self._feed_rms = 0.98 * getattr(self, "_feed_rms", rms) + 0.02 * rms
             g = min(10.0, max(1.0, 0.16 / max(self._feed_rms, 1e-5)))
             x = x * g
-        pcm = (np.clip(x, -1.0, 1.0) * 32767).astype("<i2").tobytes()
-        port = int(self.cfg["udp_port"])
+        pcm16 = (np.clip(x, -1.0, 1.0) * 32767).astype("<i2")
         step = UDP_CHUNK * 2
+        if self._dw_centre:
+            # two channels: the same samples on both sides, interleaved
+            pcm16 = np.repeat(pcm16, 2)
+            step = (UDP_CHUNK // 2) * 4
+        pcm = pcm16.tobytes()
+        port = int(self.cfg["udp_port"])
         try:
             for i in range(0, len(pcm), step):
                 u.sendto(pcm[i:i + step], ("127.0.0.1", port))
@@ -502,13 +582,17 @@ class AprsStation:
         f = np.fft.rfftfreq(len(x), 1.0 / 48000)
         band = spec[(f >= 300) & (f <= 3000)].sum() + 1e-12
         tones = spec[((f >= 1050) & (f <= 1350)) | ((f >= 2050) & (f <= 2350))].sum()
+        if self._dw_centre:        # v0.9.255: a 2400 packet is a busy channel too
+            lo, hi = afsk.tones_for(2400, float(self._dw_centre))
+            t24 = spec[((f >= lo - 150) & (f <= lo + 150)) | ((f >= hi - 150) & (f <= hi + 150))].sum()
+            tones = max(tones, t24)
         rms = float(np.sqrt(np.mean(x * x))) + 1e-9
         floor = getattr(self, "_quiet_rms", rms)
         # the quiet level: follows a drop at once, a rise only slowly
         self._quiet_rms = rms if rms < floor else floor * 1.002
-        afsk = tones / band > self.AFSK_SHARE and rms > 1e-4
+        is_afsk = tones / band > self.AFSK_SHARE and rms > 1e-4
         loud = 20 * np.log10(rms / max(floor, 1e-9)) > self.LOUD_DB and rms > 0.003
-        if afsk or loud:
+        if is_afsk or loud:
             self._busy_until = now + self.BUSY_HOLD_S
 
     def channel_busy(self) -> bool:
@@ -522,6 +606,13 @@ class AprsStation:
                 s = socket.create_connection(("127.0.0.1", int(self.cfg["kiss_port"])), timeout=2)
             except OSError:
                 if self._proc is not None and self._proc.poll() is not None:
+                    # v0.9.259: quit at once -- most likely its port was taken in
+                    # the same moment (both radios' copies starting with Windows)
+                    if self._now() - getattr(self, "_dw_started", 0) < 20 and getattr(self, "_dw_retries", 0) < 3:
+                        self._dw_retries = getattr(self, "_dw_retries", 0) + 1
+                        self.status = "starting"
+                        threading.Thread(target=self._start_again, daemon=True).start()
+                        return
                     self.status = "Direwolf stopped"
                     self._log("APRS: Direwolf stopped -- see aprs/direwolf.log in SARA FM's folder.")
                     return
@@ -537,7 +628,18 @@ class AprsStation:
                         continue
                     if not d:
                         break
-                    for f in reader.feed(d):
+                    for port, cmd, f in reader.feed_all(d):
+                        if cmd != 0 or not f:
+                            continue
+                        self._last_rx_t = self._now()       # any packet: the channel was busy
+                        p = self.packet
+                        if p is not None:
+                            try:
+                                p.on_frame(port, f)
+                            except Exception as e:
+                                self._log(f"Packet: could not pass on a frame: {e}")
+                        if port != 0 or not self.cfg.get("enabled"):
+                            continue
                         try:
                             self.on_frame(f)
                         except Exception as e:
@@ -726,7 +828,7 @@ class AprsStation:
                 self._tx_q.append((fmt_message(m["peer"], m["text"], m["num"]),
                                    f"message to {m['peer']} (try {m['tries']})", m))
                 self._tx_event.set()
-        if (self.cfg.get("beacon") and self.cfg.get("lat") is not None
+        if (self.cfg.get("enabled") and self.cfg.get("beacon") and self.cfg.get("lat") is not None
                 and self.cfg.get("lon") is not None and now >= self.next_beacon):
             self.next_beacon = now + 60 * int(self.cfg["interval_min"])
             self._queue_tx(self._position_info(), why="position beacon")
